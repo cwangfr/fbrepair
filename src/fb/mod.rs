@@ -14,8 +14,10 @@ use std::{
 
 use libloading::os::windows::{Library, Symbol, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows_sys::Win32::{
-    Foundation::HMODULE,
-    Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_ACP, WC_NO_BEST_FIT_CHARS},
+    Foundation::{ERROR_NO_UNICODE_TRANSLATION, HMODULE},
+    Globalization::{
+        GetACP, MultiByteToWideChar, WideCharToMultiByte, CP_ACP, CP_UTF8, WC_ERR_INVALID_CHARS, WC_NO_BEST_FIT_CHARS,
+    },
     System::{
         LibraryLoader::GetModuleFileNameW, ProcessStatus::K32EnumProcessModules, Threading::GetCurrentProcess,
     },
@@ -160,27 +162,42 @@ pub fn loaded_modules() -> Vec<PathBuf> {
 
 /// 转成系统代码页(引擎只认这种路径)。有无法表示的字符时报错。
 pub(crate) fn to_acp(s: &OsStr) -> io::Result<Vec<u8>> {
+    // SAFETY: 无参数,只返回数值。
+    to_code_page(s, unsafe { GetACP() })
+}
+
+fn to_code_page(s: &OsStr, code_page: u32) -> io::Result<Vec<u8>> {
     let wide: Vec<u16> = s.encode_wide().collect();
+    if wide.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = vec![0u8; wide.len() * 4];
     let mut lossy = 0;
-    // SAFETY: 两个缓冲区的长度都如实传入;lossy 是有效的输出变量。
+    // 按文档,UTF-8 只能用 WC_ERR_INVALID_CHARS,且不能传 lpUsedDefaultChar。
+    let (flags, used_default): (_, *mut _) =
+        if code_page == CP_UTF8 { (WC_ERR_INVALID_CHARS, null_mut()) } else { (WC_NO_BEST_FIT_CHARS, &mut lossy) };
+    // SAFETY: 两个缓冲区的长度都如实传入;used_default 为空或指向 lossy。
     let len = unsafe {
         WideCharToMultiByte(
-            CP_ACP,
-            WC_NO_BEST_FIT_CHARS,
+            code_page,
+            flags,
             wide.as_ptr(),
             wide.len() as i32,
             out.as_mut_ptr(),
             out.len() as i32,
             null(),
-            &mut lossy,
+            used_default,
         )
     };
-    if lossy != 0 || (len == 0 && !wide.is_empty()) {
+    let err = io::Error::last_os_error();
+    if lossy != 0 || (len == 0 && err.raw_os_error() == Some(ERROR_NO_UNICODE_TRANSLATION as i32)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("路径含有系统代码页无法表示的字符: {}", s.to_string_lossy()),
         ));
+    }
+    if len == 0 {
+        return Err(err);
     }
     out.truncate(len as usize);
     Ok(out)
@@ -193,4 +210,46 @@ pub(crate) fn from_acp(bytes: &[u8]) -> String {
     let len =
         unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), out.len() as i32) };
     String::from_utf16_lossy(&out[..len as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHINESE: &str = "D:\\收银 系统\\数据.FDB";
+    const FRENCH: &str = "D:\\Caisse été\\Données.FDB";
+
+    fn encode(s: &str, code_page: u32) -> io::Result<Vec<u8>> {
+        to_code_page(s.as_ref(), code_page)
+    }
+
+    #[test]
+    fn ansi_code_pages() {
+        for (s, page, encoding) in [
+            (CHINESE, 936, encoding_rs::GBK),
+            (FRENCH, 936, encoding_rs::GBK),
+            (FRENCH, 1252, encoding_rs::WINDOWS_1252),
+        ] {
+            assert_eq!(encode(s, page).unwrap(), encoding.encode(s).0.to_vec(), "{s} {page}");
+        }
+        let err = encode(CHINESE, 1252).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(CHINESE), "{err}");
+    }
+
+    #[test]
+    fn utf8_code_page() {
+        for s in [CHINESE, FRENCH] {
+            assert_eq!(encode(s, 65001).unwrap(), s.as_bytes(), "{s}");
+        }
+        // 孤立的代理项无法用 UTF-8 表示。
+        let broken = OsString::from_wide(&[0x44, 0xd800]);
+        assert_eq!(to_code_page(&broken, 65001).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn other_failures_report_the_system_error() {
+        // 87 = ERROR_INVALID_PARAMETER:代码页不存在,不能说成是路径的问题。
+        assert_eq!(encode(FRENCH, 64999).unwrap_err().raw_os_error(), Some(87));
+    }
 }
