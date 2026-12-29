@@ -363,37 +363,59 @@ pub struct IndexFailure { pub table:String, pub index:String, pub constraint:Opt
 
 ### Task 10: 逐表抢救(级别 3)
 
-**Files:** Create: `src/jobs/salvage.rs`、`tests/salvage.rs`
+**Files:** Create: `src/salvage.rs`、`tests/salvage.rs`;Modify: `src/repair.rs`、`src/rawpage.rs`、`src/fb/{mod,consts,db}.rs`、`src/lib.rs`、`tests/repair_flow.rs`
 
-**Interfaces:** Consumes: `candidate_records`、`db_key`、Task 3 的 `Db`。Produces:
+**Interfaces:** Consumes: `rawpage::db_key`、`fb::db`、`fb::svc`、`repair.rs` 的 `Ctx`(子进程、停顿检测、日志)。Produces:
 ```rust
-pub struct TableSalvage { pub table:String, pub copied:u64, pub unreadable:u64, pub rejected:u64, pub nulled_arrays:bool }
-pub struct SalvageFinish { pub indexes:IndexResult, pub generators_guessed:Vec<String>, pub generators_unknown:Vec<String> }
-/// 父进程端:崩溃后换新进程续跑
-pub fn salvage_all(ctx:&JobCtx, src:&str, dst:&str, tables:&[String]) -> Result<Vec<TableSalvage>, SalvageError>;
-pub enum SalvageError { NoSchema(String), Cancelled }
-pub struct JobCtx<'a> { pub rt:&'a Runtime, pub dir:&'a Path, pub cancel:&'a AtomicBool, pub on_event:&'a mut dyn FnMut(&Event) }
+// rawpage.rs,可在 Linux 编译和测试
+pub struct PageRef { pub relation:u16, pub sequence:u32, pub page:u32 }
+pub fn data_pages(f:&mut (impl Read+Seek), page_size:u16) -> io::Result<Vec<PageRef>>;  // 按 (relation, sequence, page) 升序
+pub fn records_on(page:&[u8], relation:u16) -> Vec<u64>;                              // 一页上的候选记录号,升序
+// fb/db.rs
+pub struct Transaction / Statement 公开:预编译一次,逐行绑定、执行、读取、关闭游标
+pub fn copy_blob(..)   // 从一个连接逐段复制到另一个连接,不把整个 BLOB 读入内存,保留分段或流类型
+// salvage.rs
+pub struct TableSalvage { pub table:String, pub copied:u64, pub unreadable:u64, pub absent:u64, pub rejected:u64,
+    pub blobs_lost:u64, pub arrays_lost:bool, pub gave_up:bool }
+pub struct Salvage { pub tables:Vec<TableSalvage>, pub generators_guessed:Vec<String>, pub generators_unknown:Vec<String> }
 ```
 
-- [ ] **Step 1:** 写失败测试:
+**何时执行:** 见设计第 5 节步骤 3。先在级别 1、2 中选出较好的一份,删除另一份,再开始,这样同时存在的文件不超过原来的空间预算。
+
+- [ ] **Step 1:** 写失败测试(`tests/salvage.rs`,经 worker 子进程执行;测试钩子 `FBREPAIR_FORCE_SALVAGE` 跳过级别 1、2):
 ```rust
-#[test] fn healthy_db_copies_everything()    // 各表行哈希(含 BLOB、重音字节)== expected
-#[test] fn bad_page_loses_only_its_rows()    // 读出 == expected − Lost.rows
-#[test] fn bugcheck_resumes_after_record()   // 用故障钩子在第 100 条触发崩溃 → 其余全部复制,该条最多试 2 次
+#[test] fn healthy_db_copies_everything()    // 各表行哈希(含 BLOB、重音字节)== expected;对象清单与原库相同
+#[test] fn bad_page_loses_only_its_rows()    // 读出 == expected − Lost.rows;只丢 BLOB 的行仍在,字段为空,blobs_lost 正确
+#[test] fn bugcheck_resumes_after_record()   // DataPageRowBad:只少这一条;钩子在第 1500 条崩溃 → 其余全部复制
+#[test] fn endless_loop_is_skipped()         // "loop" 样本:停住的一条被跳过,其余全部复制
 #[test] fn accents_and_chinese_bytes_survive() // WIN1252 'é' (0xE9)、NONE 列中的 GBK 字节、UTF8 列均不变
 #[test] fn dialect1_and_quoted_names()       // 方言 1 库,以及方言 3 的 "Order Line" 表,均完整复制
-#[test] fn invalid_rows_go_to_csv()          // 违反 CHECK 或 NOT NULL 的行进入 rejected.csv,不进新库
-#[test] fn generators_and_triggers_restored()// 序列值 == 原值;触发器启用状态 == 原状态;复制时触发器没有执行
-#[test] fn duplicate_rows_never_created()    // 崩溃续跑后,无主键的表也没有重复行
+#[test] fn blobs_keep_content_and_type()     // 空、超过 64 KB、流类型
+#[test] fn invalid_rows_go_to_csv()          // 违反 CHECK 或 NOT NULL 的行进入 rejected.csv,不进新库,计入 rejected
+#[test] fn generators_and_triggers_restored()// 序列值 == 原值;触发器启用状态 == 原状态;复制时触发器没有执行(AUDIT_LOG 行数不变)
+#[test] fn duplicate_rows_never_created()    // 在提交之后、报告之前崩溃 → 无主键的 AUDIT_LOG 没有重复行
 ```
-- [ ] **Step 2:** `SalvageSchema`:仅结构备份并恢复(0x800C / 0x2304),`bring_online`,停用用户触发器(仅 `RDB$SYSTEM_FLAG = 0`;CHECK 约束由系统触发器实现,必须保持启用)。跳过视图、外部表、临时表。
-- [ ] **Step 3:** `SalvageTable`:候选记录号来自 `candidate_records`,**始终按 DB_KEY 升序逐条读取**。这样续跑位置明确,也不会重复。每 1000 条提交,提交成功后才发 `Checkpoint`。普通读错误在进程内跳过并计入 `unreadable`。 候选记录号读不到行是正常情况(记录确实已删除,或插入没有提交),不计入 `unreadable`;只有引擎报错的才计入。
-  - 进程崩溃或 bugcheck 时,父进程以 `resume_after = checkpoint`、`careful = true` 重启。careful 模式在读每条之前发 `Trying`,每条单独提交,越过上次的 1000 条区间后恢复批量。若 careful 模式再次崩溃,且 `trying` 与上次相同,则以 `resume_after = trying` 跳过该条。
-  - 此处与设计略有不同:设计是先顺序读,遇到坏处再改用 DB_KEY。统一用 DB_KEY 可避免两种读法切换时重复或遗漏。
-  - 方言 3 的标识符加双引号并转义;方言 1 不加。
-  - 计算列(`RDB$COMPUTED_BLR` 非空)不复制;数组列写 NULL 并置 `nulled_arrays`;BLOB 按段复制,保留子类型。
-- [ ] **Step 4:** `SalvageFinish`:序列用 `GEN_ID(名称, 0)` 读取。读不到时,经 `RDB$DEPENDENCIES` 找到使用它的触发器和表;该表为单列整数主键时设为最大值加 1,记入 `generators_guessed`;否则记入 `generators_unknown`。最后恢复触发器状态,执行 Task 9 的 `FinishIndexes`。
-- [ ] **Step 5:** Expected: 8 passed。Commit。
+- [ ] **Step 2:** 结构:`BACKUP_METADATA_ONLY` 备份未经修补的新副本,`RESTORE_METADATA_ONLY` 以原所有者恢复,联机,停用 `RDB$SYSTEM_FLAG = 0` 的表触发器。CHECK 约束由系统触发器实现,保持启用。表清单取自原库(不含视图、外部表、临时表)。
+- [ ] **Step 3:** 复制:
+  - 子进程先扫描一次文件,把 `PageRef` 写入工作目录的 `level3.idx`;之后各次续跑读这个文件,不再扫描。逐表按 `sequence` 逐页取候选记录号,不把整张表的记录号读入内存。
+  - 源连接只读、不做垃圾回收、不触发数据库触发器。`SELECT 列 FROM 表 WHERE RDB$DB_KEY = ?` 和 `INSERT` 都只编译一次。
+  - 计算列(`RDB$COMPUTED_BLR` 非空)不复制;数组列写 NULL 并置 `arrays_lost`;方言 3 的标识符加双引号并转义,方言 1 不加。
+  - 读不到行是正常情况(确实已删除,或插入没有提交),计入 `absent`,不算丢失;引擎报错才计入 `unreadable`。BLOB 读不出时该字段写 NULL 并计入 `blobs_lost`。
+  - 插入失败:磁盘写满、读写错误、bugcheck 使级别 3 整个失败;其他错误(约束、转换)把这一行写入 `rejected.csv`,计入 `rejected`。
+  - **恰好一次:** 新库中建临时用的进度表,每 1000 条与数据在同一事务中更新 `(表, 最后处理的记录号, 各项计数)`。续跑从它读位置,不依赖子进程的输出。`finish` 时删除进度表。
+  - 崩溃或停住后换新进程,先逐条提交并在读之前报告 `trying`,越过上次的区间后恢复批量。同一条第二次崩溃时改为不读 BLOB 再试,第三次则跳过,计入 `unreadable`。
+  - 防止无限耗时:一张表崩溃超过 100 次后,每次崩溃跳过整页;此后又连续跳过 20 页,或停住 3 次,则放弃这张表的其余部分,置 `gave_up`。
+- [ ] **Step 4:** 收尾:序列用 `GEN_ID(名称, 0)` 从源库读取并设置。读不到时,经 `RDB$DEPENDENCIES` 找到使用它的触发器和表;该表为单列整数主键时设为最大值,记入 `generators_guessed`,否则记入 `generators_unknown`。然后恢复触发器状态、删除进度表、执行现有的 `finish`(原库有效的索引全部启用,建不成的列入报告)。
+- [ ] **Step 5:** 接入 `repair.rs`:级别 3 的结果同样做清单比较和完整校验,按记录总数与已有结果比较,结果最高 🟡。报告列出每张受影响表的读不出、被拒、留空的数量,以及猜测或未知的序列;只要有一项不为 0 就写明。级别 3 每 2 秒报告一次"正在抢救表 X(第 n 张,共 m 张):已复制 k 条"。取消后只留日志。
+- [ ] **Step 6:** 更新 `tests/repair_flow.rs`:`page_zeroed`、`row_bad`、`truncated`、`loop` 的丢失行数不得多于现在;`pointer` 由 Failed 变为 Partial,其余各表一行不少;`system`、`header`、`tip` 仍为 Failed。Expected: `salvage` 10 passed,其他测试全部通过。Commit。
+
+### Task 10A: 重建指针页
+
+**Files:** Modify: `src/rawpage.rs`、`src/salvage.rs`、`tests/salvage.rs`、`tests/repair_flow.rs`
+
+- [ ] **Step 1:** 写失败测试:单个指针页清零、多个指针页中的第 1 / 中间 / 最后一个清零(4096 和 8192),重建后逐表抢救的行 == expected;重建只改动坏页;正常库不做任何改动。`repair_flow` 的 `pointer` 样本一行不少。
+- [ ] **Step 2:** 只在级别 3 的副本上进行,在引擎打开副本之前。指针页的编号取自 `RDB$PAGES`(直接从页中解析,不经过引擎)和相邻指针页的 `ppg_next`;类型不对、表号不对或全 0 的页按数据页的 `(relation, sequence)` 重建。同一 `(relation, sequence)` 有多个数据页时,不猜测,放弃这张表的重建并写入日志。
+- [ ] **Step 3:** 结果仍最高 🟡。Expected: 全部 PASS。Commit。
 
 ### Task 11: 校验与结果判定
 
@@ -562,6 +584,23 @@ pub fn recover_on_start(host:&dyn Host) -> Vec<Summary>;
 - [ ] **Step 2:** 在干净的 Windows 7 SP1 32 位、64 位、Windows 10、11 上,只复制一个 exe,逐条执行设计第 9 节的 8 条验收标准和两个 `real-windows` 测试,结果写入验收记录。未执行的写"未验证"。
 - [ ] **Step 3:** 若用户提供了真实的现场损坏库,用其副本执行并记录。该库不入 git。
 - [ ] **Step 4:** 写一页操作说明:何时使用、三步操作、四种结果各该做什么、如何恢复到修复前、何时联系技术人员。关于对话框给出许可证文件和 Firebird 源码链接。Commit。
+
+## 现状(第一版交付后)
+
+第一版把流程直接写在 `src/repair.rs` 和 `src/gui.rs` 中,没有按任务 6–16 的模块划分。已有的不重写,后续任务只补缺少的部分:
+
+| 任务 | 已有 | 还缺 |
+|---|---|---|
+| 6 子进程 | 全部(停顿检测代替"不设超时") | — |
+| 7 锁定与复制 | 锁定、复制 | 坏扇区按页填零;非 ASCII 目录时改用卷根下的工作目录 |
+| 8 替换 | 替换、失败时换回 | 断电恢复、回退到修复前、历次记录 |
+| 9 级别 1、2 | 全部,含 sweep 重试 | — |
+| 11 判定 | 全部,含对象清单和系统索引检查 | — |
+| 12 Windows 环境 | 磁盘空间、单实例 | 服务停止和恢复、占用程序、查找数据库、UDF 复制、旧格式的现场引擎判断 |
+| 13、14 流程与中断测试 | 主流程、取消 | 服务守卫、强制中断测试 |
+| 15 报告 | 文字报告 | 诊断包、预防建议 |
+| 16 界面 | 选择文件、进度、结果 | 数据库列表、回退入口、等待时限 |
+| 17 验收 | — | 全部 |
 
 ## 执行前需要用户提供
 
