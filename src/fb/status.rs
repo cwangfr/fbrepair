@@ -23,6 +23,11 @@ impl FbError {
         self.gds.contains(&ISC_BUG_CHECK)
     }
 
+    /// 本工具自己发现的错误,不是引擎报告的。
+    pub(super) fn ours(text: impl Into<String>) -> FbError {
+        FbError { gds: Vec::new(), text: text.into() }
+    }
+
     pub(super) fn from_status(status: &StatusVector, interpret: FbInterpret) -> FbError {
         let mut lines = Vec::new();
         let mut next = status.as_ptr();
@@ -50,7 +55,7 @@ impl std::error::Error for FbError {}
 
 impl From<io::Error> for FbError {
     fn from(e: io::Error) -> Self {
-        FbError { gds: Vec::new(), text: e.to_string() }
+        FbError::ours(e.to_string())
     }
 }
 

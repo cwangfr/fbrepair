@@ -1,18 +1,22 @@
 //! `fbembed.dll` 2.5.8 的 FFI。只在 worker 子进程中使用。
 
 pub mod consts;
+pub mod db;
+mod sqlda;
 mod status;
+pub mod svc;
 
 use std::{
     env,
     ffi::{OsStr, OsString},
     io,
+    mem::ManuallyDrop,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 
-use libloading::os::windows::{Library, Symbol, LOAD_WITH_ALTERED_SEARCH_PATH};
+use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_UNICODE_TRANSLATION, HMODULE},
     Globalization::{
@@ -26,33 +30,84 @@ use windows_sys::Win32::{
 use crate::runtime;
 use consts::*;
 pub use status::FbError;
+use sqlda::XSqlda;
 use status::StatusVector;
 
 /// 已加载的引擎。
 pub struct Fb {
-    lib: Library,
+    api: Api,
+    /// 一旦加载就不再卸载:引擎的后台线程可能还在运行其中的代码。
+    _lib: ManuallyDrop<Library>,
 }
 
-type SvcHandle = u32;
-type ServiceAttach = unsafe extern "system" fn(*mut isize, u16, *const u8, *mut SvcHandle, u16, *const u8) -> isize;
-type ServiceDetach = unsafe extern "system" fn(*mut isize, *mut SvcHandle) -> isize;
-type ServiceQuery = unsafe extern "system" fn(
-    *mut isize,
-    *mut SvcHandle,
-    *mut u32,
-    u16,
-    *const u8,
-    u16,
-    *const u8,
-    u16,
-    *mut u8,
-) -> isize;
+/// 连接、事务、语句、服务的句柄。0 表示没有。
+type Handle = u32;
+
+/// `ISC_TEB`
+#[repr(C)]
+struct Teb {
+    db: *mut Handle,
+    tpb_len: i32,
+    tpb: *const u8,
+}
+
+type DescribeFn = unsafe extern "system" fn(*mut isize, *mut Handle, u16, *mut XSqlda) -> isize;
+
+/// 声明用到的引擎函数,加载时一次取齐全部地址。
+macro_rules! api {
+    ($($name:ident: $signature:ty;)*) => {
+        struct Api { $($name: $signature,)* }
+
+        impl Api {
+            /// SAFETY: `lib` 必须是 2.5.8 的 fbembed.dll,并且一直保持加载。
+            unsafe fn resolve(lib: &Library) -> Result<Api, FbError> {
+                Ok(Api { $($name: *lib.get::<$signature>(stringify!($name).as_bytes()).map_err(|e| {
+                    FbError::ours(format!("fbembed.dll 缺少函数 {}: {e:?}", stringify!($name)))
+                })?,)* })
+            }
+        }
+    };
+}
+
+// 签名与 2.5.8 的 ibase.h 一致。
+api! {
+    fb_interpret: status::FbInterpret;
+
+    isc_service_attach: unsafe extern "system" fn(*mut isize, u16, *const u8, *mut Handle, u16, *const u8) -> isize;
+    isc_service_detach: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+    isc_service_start: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle, u16, *const u8) -> isize;
+    isc_service_query: unsafe extern "system" fn(
+        *mut isize, *mut Handle, *mut Handle, u16, *const u8, u16, *const u8, u16, *mut u8,
+    ) -> isize;
+
+    isc_attach_database: unsafe extern "system" fn(*mut isize, i16, *const u8, *mut Handle, i16, *const u8) -> isize;
+    isc_create_database: unsafe extern "system" fn(
+        *mut isize, u16, *const u8, *mut Handle, u16, *const u8, u16,
+    ) -> isize;
+    isc_detach_database: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+    isc_database_info: unsafe extern "system" fn(*mut isize, *mut Handle, i16, *const u8, i16, *mut u8) -> isize;
+
+    // isc_start_transaction 是可变参数函数,改用这个。
+    isc_start_multiple: unsafe extern "system" fn(*mut isize, *mut Handle, i16, *const Teb) -> isize;
+    isc_commit_transaction: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+    isc_rollback_transaction: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+
+    isc_dsql_allocate_statement: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle) -> isize;
+    isc_dsql_prepare: unsafe extern "system" fn(
+        *mut isize, *mut Handle, *mut Handle, u16, *const u8, u16, *mut XSqlda,
+    ) -> isize;
+    isc_dsql_describe: DescribeFn;
+    isc_dsql_describe_bind: DescribeFn;
+    isc_dsql_execute: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle, u16, *mut XSqlda) -> isize;
+    isc_dsql_fetch: DescribeFn;
+    isc_dsql_free_statement: unsafe extern "system" fn(*mut isize, *mut Handle, u16) -> isize;
+}
 
 impl Fb {
     /// 校验 `runtime_dir` 中的全部引擎文件,然后加载其中的 `fbembed.dll`。
     pub fn load(runtime_dir: &Path) -> Result<Fb, FbError> {
         if !runtime_dir.is_absolute() {
-            return Err(FbError { gds: Vec::new(), text: format!("运行目录必须是绝对路径: {}", runtime_dir.display()) });
+            return Err(FbError::ours(format!("运行目录必须是绝对路径: {}", runtime_dir.display())));
         }
         runtime::verify(runtime_dir)?;
 
@@ -67,69 +122,47 @@ impl Fb {
         // 这个标志让依赖的 DLL 从 fbembed.dll 所在目录查找,而不是当前 exe 的目录。
         // SAFETY: 路径是绝对路径,内容刚校验过是官方引擎,其初始化代码没有额外要求。
         let lib = unsafe { Library::load_with_flags(runtime_dir.join("fbembed.dll"), LOAD_WITH_ALTERED_SEARCH_PATH) }
-            .map_err(|e| FbError { gds: Vec::new(), text: format!("加载 fbembed.dll 失败: {e:?}") })?;
-        Ok(Fb { lib })
+            .map_err(|e| FbError::ours(format!("加载 fbembed.dll 失败: {e:?}")))?;
+        let lib = ManuallyDrop::new(lib);
+        // SAFETY: 内容已校验;ManuallyDrop 使它不会卸载。
+        let api = unsafe { Api::resolve(&lib)? };
+        Ok(Fb { api, _lib: lib })
     }
 
-    /// 引擎版本,如 `WI-V2.5.8.27089 Firebird 2.5`。
-    pub fn server_version(&self) -> Result<String, FbError> {
-        const USER: &[u8] = b"SYSDBA";
-        let mut spb = vec![ISC_SPB_VERSION, ISC_SPB_CURRENT_VERSION, ISC_SPB_USER_NAME, USER.len() as u8];
-        spb.extend(USER);
-
+    /// 调用一个引擎函数并检查结果。`f` 收到错误向量的指针,返回该函数的返回值。
+    fn call(&self, f: impl FnOnce(*mut isize) -> isize) -> Result<(), FbError> {
         let mut status: StatusVector = [0; 20];
-        let mut handle: SvcHandle = 0;
-        let mut buf = [0u8; 256];
-        // SAFETY: 三个函数的签名与 2.5.8 的 ibase.h 一致;所有指针在调用期间有效,长度如实传入。
-        unsafe {
-            let attach = self.sym::<ServiceAttach>("isc_service_attach")?;
-            let query = self.sym::<ServiceQuery>("isc_service_query")?;
-            let detach = self.sym::<ServiceDetach>("isc_service_detach")?;
-
-            // 服务名长度传 0 表示以 0 结尾。
-            attach(status.as_mut_ptr(), 0, "service_mgr\0".as_ptr(), &mut handle, spb.len() as u16, spb.as_ptr());
-            self.check(&status)?;
-            let request = [ISC_INFO_SVC_SERVER_VERSION];
-            query(
-                status.as_mut_ptr(),
-                &mut handle,
-                null_mut(),
-                0,
-                null(),
-                request.len() as u16,
-                request.as_ptr(),
-                buf.len() as u16,
-                buf.as_mut_ptr(),
-            );
-            let result = self.check(&status);
-            let mut ignored: StatusVector = [0; 20];
-            detach(ignored.as_mut_ptr(), &mut handle);
-            result?;
+        let code = f(status.as_mut_ptr());
+        if status[0] == ISC_ARG_GDS && status[1] != 0 {
+            return Err(FbError::from_status(&status, self.api.fb_interpret));
         }
-
-        // 回复格式:项目代码、2 字节小端长度、内容。
-        let len = usize::from(u16::from_le_bytes([buf[1], buf[2]]));
-        match buf.get(3..3 + len) {
-            Some(text) if buf[0] == ISC_INFO_SVC_SERVER_VERSION => Ok(from_acp(text)),
-            _ => Err(FbError { gds: Vec::new(), text: format!("无法识别的版本回复: {:02x?}", &buf[..16]) }),
+        if code != 0 {
+            return Err(FbError::ours(format!("引擎返回代码 {code},但没有说明原因")));
         }
+        Ok(())
     }
+}
 
-    /// SAFETY: `T` 必须是该导出函数的真实签名。
-    unsafe fn sym<T>(&self, name: &str) -> Result<Symbol<T>, FbError> {
-        self.lib
-            .get(name.as_bytes())
-            .map_err(|e| FbError { gds: Vec::new(), text: format!("fbembed.dll 缺少函数 {name}: {e:?}") })
-    }
+/// 解析信息回复开头的一项:项目代码、2 字节小端长度、内容。返回内容和其后的部分。
+fn info_item(reply: &[u8], item: u8) -> Option<(&[u8], &[u8])> {
+    let (head, rest) = (reply.get(..3)?, &reply[3..]);
+    let len = usize::from(u16::from_le_bytes([head[1], head[2]]));
+    (head[0] == item && len <= rest.len()).then(|| rest.split_at(len))
+}
 
-    fn check(&self, status: &StatusVector) -> Result<(), FbError> {
-        if status[0] != ISC_ARG_GDS || status[1] == 0 {
-            return Ok(());
-        }
-        // SAFETY: 签名与 2.5.8 的 ibase.h 一致。
-        let interpret = unsafe { self.sym::<status::FbInterpret>("fb_interpret")? };
-        Err(FbError::from_status(status, *interpret))
+/// 数据库或备份文件的路径,转成引擎使用的编码。
+///
+/// 只接受绝对路径:引擎会把 `主机名:路径` 当成远程服务器,把其他写法当成别名。
+fn database_path(path: &str) -> Result<Vec<u8>, FbError> {
+    if !Path::new(path).is_absolute() || path.contains('\0') {
+        return Err(FbError::ours(format!("必须是绝对路径: {path:?}")));
     }
+    let path = to_acp(path.as_ref())?;
+    // 各接口的长度参数最小的是 i16。
+    if path.len() > i16::MAX as usize {
+        return Err(FbError::ours("路径过长"));
+    }
+    Ok(path)
 }
 
 /// 当前进程已加载的全部模块的路径。
