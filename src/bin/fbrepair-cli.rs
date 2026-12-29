@@ -21,8 +21,16 @@ fn main() {
 #[cfg(windows)]
 fn repair(path: &str, apply: bool) -> i32 {
     use fbrepair::repair::{repair, Single, Status};
-    let result = Single::acquire()
-        .and_then(|_single| repair(path.as_ref(), &|step| println!("{step}"), &Default::default()));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = |step: &str| {
+        println!("{step}");
+        // 测试用:走到指定的步骤时取消。
+        #[cfg(feature = "test-hooks")]
+        if std::env::var("FBREPAIR_CANCEL_AT").is_ok_and(|at| step.contains(&at)) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    let result = Single::acquire().and_then(|_single| repair(path.as_ref(), &progress, &cancel));
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(e) => {

@@ -637,7 +637,10 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
 }
 
 const OFFLINE: &str = "原库处于离线(停用)状态,软件可能因此打不开它。";
-const SHADOW: &str = "这个数据库带有影子文件,本工具处理不了,请联系技术人员。";
+const SHADOW: &str = "这个数据库带有(或曾经带有)影子文件,本工具处理不了,请联系技术人员。\n\
+                      如果影子文件早已删除,技术人员可以用 gbak 备份并恢复一次,清除残留的记录。";
+/// 引擎日志最多抄录这么多行:损坏严重时每条坏记录都有一行。
+const LOG_LINES: usize = 5000;
 
 /// 读大文件时随时可以取消。
 struct Cancellable<'a>(File, &'a AtomicBool);
@@ -711,11 +714,25 @@ impl Ctx<'_> {
         let engine_log = self.rt.dir.join("firebird.log");
         let _ = fs::remove_file(&engine_log);
         let errors = self.verify("verify", &work)?;
-        let found = String::from_utf8_lossy(&fs::read(&engine_log).unwrap_or_default()).into_owned();
-        self.note(&found);
+        let (mut named, mut in_system) = (false, false);
+        if let Ok(f) = File::open(&engine_log) {
+            // 日志可能很大,逐行处理,不整个读入内存。读到一半出错时,当作不知道是哪个表。
+            for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
+                let Ok(line) = line else {
+                    named = false;
+                    break;
+                };
+                let line = String::from_utf8_lossy(&line);
+                named |= line.contains("in table ");
+                in_system |= line.contains("in table RDB$");
+                if n < LOG_LINES {
+                    self.note(line.trim_end());
+                }
+            }
+        }
         // 备份要经过系统索引查找各种定义,这些索引缺了内容,就会悄悄漏掉一部分,逐项核对也未必都能发现。
         let system = errors.is_some_and(|e| e.index > 0)
-            && (found.contains("in table RDB$") || !found.contains("in table "));
+            && (in_system || !named);
 
         self.step("正在尝试直接备份并恢复…");
         let mut best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", &base)?;

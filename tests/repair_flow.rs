@@ -203,7 +203,6 @@ fn make(kind: &str, dir: &Path) {
         "dropped_shadow" => {
             let create = format!("CREATE SHADOW 1 '{}'", dir.join("S.SHD").display());
             exec(&[&create, "DROP SHADOW 1"]);
-            // 有后续事务之后,旧版本仍留在文件中,但不再有内容。
             return exec(&["SELECT COUNT(*) FROM RDB$FILES", "SELECT 1 FROM RDB$DATABASE"]);
         }
         // 引擎自身的限制:字段单独授过权,再改名,备份就无法恢复。
@@ -324,6 +323,7 @@ struct Run {
     /// 丢失或改变的行数。没有替换时为 None。
     lost: Option<usize>,
     log: String,
+    elapsed: Duration,
 }
 
 fn repair(dir: &Dir, name: &str) -> Run {
@@ -337,9 +337,10 @@ fn repair(dir: &Dir, name: &str) -> Run {
         .env("FBREPAIR_SPIN_SECS", "4")
         .output()
         .unwrap();
+    let elapsed = started.elapsed();
     let code = out.status.code().unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    println!("######## {}: 退出码 {code}, {:?}\n{text}", dir.0.display(), started.elapsed());
+    println!("######## {}: 退出码 {code}, {elapsed:?}\n{text}", dir.0.display());
 
     // 无论结果如何,损坏前的原文件都必须原样保留:没有替换时是它自己,替换后是备份。
     let files: Vec<_> = fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().path()).collect();
@@ -357,7 +358,7 @@ fn repair(dir: &Dir, name: &str) -> Run {
             .sum()
     });
     println!("丢失或改变的行: {lost:?}");
-    Run { code, text, lost, log }
+    Run { code, text, lost, log, elapsed }
 }
 
 fn case(kind: &str, status: &str, mentions: &[&str]) -> Run {
@@ -462,9 +463,17 @@ fn cancelling_leaves_nothing_behind() {
     child("index", &dir.0);
     let files = || fs::read_dir(&dir.0).unwrap().count();
     let before = (files(), fs::read(dir.0.join("DATA.FDB")).unwrap());
-    let result = fbrepair::repair::repair(&dir.0.join("DATA.FDB"), &|_| (), &true.into());
-    assert_eq!(result.err().as_deref(), Some("已取消"));
-    assert!((files(), fs::read(dir.0.join("DATA.FDB")).unwrap()) == before);
+    let exe = env::var("FBREPAIR_CLI").unwrap_or(env!("CARGO_BIN_EXE_fbrepair-cli").into());
+    for step in ["检查运行环境", "复制数据库", "读取表和记录数", "检查损坏情况", "直接备份并恢复"] {
+        let out = Command::new(&exe)
+            .args(["repair", &dir.file("DATA.FDB"), "--apply"])
+            .env("FBREPAIR_CANCEL_AT", step)
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.code() == Some(2) && text.contains("已取消") && text.contains(step), "{step}\n{text}");
+        assert!((files(), fs::read(dir.0.join("DATA.FDB")).unwrap()) == before, "{step}");
+    }
 }
 
 /// 引擎的备份经过系统索引查找字段,索引缺一项时会悄悄丢掉整个字段。
@@ -495,14 +504,15 @@ fn shadow_files_are_never_touched() {
     for kind in ["shadow_manual", "shadow_auto", "shadow_moved"] {
         case(kind, "", &["影子文件"]);
     }
+    // 影子文件删除后,旧记录还留在文件中,分不清是否仍然有效,所以照样拒绝,但要说明出路。
+    case("dropped_shadow", "", &["曾经带有", "gbak"]);
 }
 
 /// 引擎陷入死循环时按没有读写来判断,不会一直等下去。
 #[test]
 fn endless_loop_is_stopped() {
-    let started = Instant::now();
     let run = case("loop", "Partial", &["表 ORDERS"]);
-    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    assert!(run.elapsed < Duration::from_secs(60), "{:?}", run.elapsed);
     assert!(run.log.contains("引擎停住"), "{}", run.log);
 }
 
