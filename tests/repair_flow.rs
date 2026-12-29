@@ -17,13 +17,12 @@ use std::{
 };
 
 use common::{
-    corrupt::{inflict, Damage, Raw},
-    engine,
-    fixture::{build, tables, FixtureOpts},
-    open, Dir, SYSDBA,
+    corrupt::{endless_loop, inflict, Damage, Raw},
+    fixture::{self, build, tables, FixtureOpts},
+    open, Dir,
 };
 use fbrepair::{
-    fb::db::{attach, create, AttachOpts, Db, Value},
+    fb::db::Value,
     rawpage::db_key,
 };
 
@@ -70,68 +69,10 @@ fn put(path: &Path, raw: &Raw, page: u32, content: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
-/// 真实数据库中常见的各种定义,以及删过表、改过字段的历史。
-const RICH: &[&str] = &[
-    "CREATE DOMAIN D_NAME AS VARCHAR(20) DEFAULT 'x' NOT NULL CHECK (VALUE <> 'bad')",
-    "CREATE DOMAIN D_NUM AS NUMERIC(15,2) DEFAULT 0",
-    "CREATE EXCEPTION E_STOP 'stop'",
-    "CREATE ROLE R_CASH", "CREATE ROLE R_BOSS",
-    "CREATE GENERATOR G1", "SET GENERATOR G1 TO 123456", "CREATE GENERATOR G2", "SET GENERATOR G2 TO -5",
-    "CREATE TABLE GONE (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER CHECK (V > 0))",
-    "CREATE TABLE A (ID INTEGER NOT NULL PRIMARY KEY, N D_NAME, M D_NUM, U INTEGER NOT NULL UNIQUE, C INTEGER CHECK (C > 0), C2 INTEGER DEFAULT 7 NOT NULL CHECK (C2 < 100), ARR INTEGER [1:5], B BLOB SUB_TYPE 1, X COMPUTED BY (ID * 2))",
-    "CREATE TABLE B (ID INTEGER NOT NULL PRIMARY KEY, A_ID INTEGER REFERENCES A ON DELETE CASCADE ON UPDATE CASCADE, A2 INTEGER, CONSTRAINT FK2 FOREIGN KEY (A2) REFERENCES A ON DELETE SET NULL)",
-    "CREATE TABLE NOKEY (S VARCHAR(10), T VARCHAR(10))",
-    "CREATE GLOBAL TEMPORARY TABLE TMP1 (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(5) DEFAULT 'q') ON COMMIT DELETE ROWS",
-    "CREATE INDEX IX_EXPR ON A COMPUTED BY (UPPER(N))",
-    "CREATE UNIQUE DESCENDING INDEX IX_UD ON A (U, C)",
-    "CREATE INDEX IX_OFF ON B (A2)", "ALTER INDEX IX_OFF INACTIVE",
-    "CREATE VIEW V1 (K, NN) AS SELECT ID, N FROM A WHERE C > 5 WITH CHECK OPTION",
-    "CREATE VIEW V2 AS SELECT K FROM V1",
-    "CREATE PROCEDURE P1 (I INTEGER, J INTEGER = 5) RETURNS (R INTEGER) AS BEGIN R = I + J; SUSPEND; END",
-    "CREATE PROCEDURE P2 AS DECLARE Z INTEGER; BEGIN SELECT R FROM P1(1) INTO :Z; IF (Z > 1000) THEN EXCEPTION E_STOP; END",
-    "CREATE TRIGGER T_A FOR A BEFORE INSERT OR UPDATE POSITION 3 AS BEGIN IF (NEW.ID IS NULL) THEN NEW.ID = GEN_ID(G1, 1); END",
-    "CREATE TRIGGER T_OFF FOR A INACTIVE AFTER DELETE AS BEGIN END",
-    "CREATE TRIGGER T_DB ON CONNECT AS BEGIN IF (1 = 0) THEN EXCEPTION E_STOP; END",
-    "DECLARE EXTERNAL FUNCTION LOWER2 CSTRING(80) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lower' MODULE_NAME 'ib_udf'",
-    "DECLARE EXTERNAL FUNCTION LPAD2 CSTRING(80), INTEGER, CSTRING(1) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lpad' MODULE_NAME 'ib_udf'",
-    "GRANT SELECT ON A TO PUBLIC",
-    "GRANT SELECT, INSERT, UPDATE (N, M) ON A TO CASHIER WITH GRANT OPTION",
-    "GRANT ALL ON B TO ROLE R_CASH", "GRANT R_CASH TO CASHIER WITH ADMIN OPTION", "GRANT EXECUTE ON PROCEDURE P1 TO PROCEDURE P2",
-    "GRANT EXECUTE ON PROCEDURE P1 TO CASHIER", "GRANT SELECT ON A TO VIEW V1", "GRANT INSERT ON B TO TRIGGER T_A", "GRANT SELECT ON V1 TO PUBLIC",
-    "GRANT REFERENCES (ID) ON A TO CASHIER", "GRANT SELECT ON GONE TO CASHIER",
-    "COMMENT ON TABLE A IS 'table a'",
-    "INSERT INTO A (ID, N, U, C) VALUES (1, 'one', 1, 6)", "INSERT INTO A (ID, N, U, C) VALUES (2, 'two', 2, 7)",
-    "INSERT INTO B VALUES (1, 1, 2)", "INSERT INTO NOKEY VALUES ('a', 'b')", "INSERT INTO NOKEY VALUES ('c', 'd')",
-    "DROP TABLE GONE",
-    "ALTER TABLE NOKEY ADD LATER INTEGER DEFAULT 3 NOT NULL", "ALTER TABLE B ADD D2 D_NAME", "ALTER TABLE NOKEY ALTER LATER TO LATER2",
-    "ALTER TABLE NOKEY DROP T", "INSERT INTO NOKEY VALUES ('e', 9)",
-];
-
-fn rich(dialect: u8, dir: &Path) {
-    let path = dir.join("DATA.FDB");
-    let path = path.to_str().unwrap();
-    let run = |db: Db, statements: &[&str]| {
-        for sql in statements {
-            db.exec(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        }
-        db.close().unwrap();
-    };
-    run(create(&engine().1, path, "SYSDBA", 4096, dialect).unwrap(), RICH);
-    // 另一个用户的表和过程。
-    let bob = AttachOpts { user: "BOB", ..SYSDBA };
-    let own = [
-        "CREATE TABLE BOBS (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER DEFAULT 1)",
-        "GRANT SELECT ON BOBS TO ALICE",
-        "CREATE PROCEDURE BP AS BEGIN END",
-        "GRANT EXECUTE ON PROCEDURE BP TO ALICE",
-    ];
-    run(attach(&engine().1, path, &bob).unwrap(), &own);
-}
-
 fn make(kind: &str, dir: &Path) {
     match kind {
-        "rich1" => return rich(1, dir),
-        "rich3" => return rich(3, dir),
+        "rich1" => return fixture::rich(1, dir),
+        "rich3" => return fixture::rich(3, dir),
         _ => {}
     }
     let shadow = matches!(kind, "shadow_manual" | "shadow_moved");
@@ -245,23 +186,7 @@ fn make(kind: &str, dir: &Path) {
         "lost_index" => {
             return stale_index(&[3, 4], "DROP INDEX IX_ORDERS_ORDERED", &["RDB$INDICES", "RDB$INDEX_SEGMENTS"])
         }
-        // 记录的旧版本指向它自己:引擎读到这里会一直循环。
-        "loop" => {
-            let db = open(text);
-            let id = tables(&db).into_iter().find(|t| t.name == "ORDERS").unwrap().id;
-            db.close().unwrap();
-            let raw = Raw::read(&path);
-            let page = raw.middle_data_page(id);
-            let start = raw.record_data(page, raw.records_on(page, id)[0]).start - 13;
-            let line = (0..usize::from(raw.word(page, 22)))
-                .find(|i| usize::from(raw.word(page, 24 + 4 * i)) == start)
-                .unwrap() as u16;
-            let mut content = raw.page(page).to_vec();
-            content[start..start + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
-            content[start + 4..start + 8].copy_from_slice(&page.to_le_bytes());
-            content[start + 8..start + 10].copy_from_slice(&line.to_le_bytes());
-            return put(&path, &raw, page, &content);
-        }
+        "loop" => return endless_loop(&path, "ORDERS"),
         "index" => Damage::IndexGarbage,
         "index_crash" => Damage::IndexCrash,
         "page_zeroed" => Damage::DataPageZeroed,
@@ -352,7 +277,7 @@ fn repair(dir: &Dir, name: &str) -> Run {
     let backup = files.iter().find(|p| p.to_str().unwrap().contains(".original-"));
     assert!(fs::read(backup.unwrap_or(&path)).unwrap() == before, "原库被改动");
     let log = files.iter().find_map(|p| fs::read_to_string(p.join("log.txt")).ok()).unwrap_or_default();
-    for left in ["engine.fdb", "work.fdb", "level1.fbk", "level2.fbk"] {
+    for left in ["engine.fdb", "work.fdb", "level1.fbk", "level2.fbk", "level3.fbk", "level3.idx"] {
         assert!(!files.iter().any(|p| p.join(left).exists()), "留下了 {left}");
     }
     let lost = backup.map(|_| {
@@ -403,14 +328,21 @@ fn index_damage_is_fixed() {
 fn data_damage_loses_only_what_is_reported() {
     // 坏页上的行,以及内容在坏页上的一个 BLOB。
     let lost = case("page_zeroed", "Partial", &["表 ORDERS", "长文本"]).lost.unwrap();
-    assert!((1..60).contains(&lost), "{lost}");
+    assert!((1..=26).contains(&lost), "{lost}");
     assert_eq!(case("row_bad", "Partial", &["表 ORDERS:原有 2000 条,修复后 1999 条,少 1 条"]).lost, Some(1));
 }
 
 #[test]
 fn truncated_file_keeps_the_rest() {
     let lost = case("truncated", "Partial", &["表 ORDERS", "表 Order Line"]).lost.unwrap();
-    assert!((1..2500).contains(&lost), "{lost}");
+    assert!((1..=2060).contains(&lost), "{lost}");
+}
+
+/// 一张表的指针页损坏时,前两级都失败,逐表抢救出其余的表。
+#[test]
+fn unreadable_table_does_not_cost_the_others() {
+    let run = case("pointer", "Partial", &["逐表抢救", "表 ORDERS:有 2000 条记录读不出来", "记录数一致的表:4 个"]);
+    assert_eq!(run.lost, Some(2000));
 }
 
 #[test]
@@ -497,7 +429,7 @@ fn objects_lost_by_mending_are_reported() {
 
 #[test]
 fn hopeless_databases_fail_clearly() {
-    for kind in ["pointer", "tip", "system"] {
+    for kind in ["tip", "system"] {
         assert_eq!(case(kind, "Failed", &["修复失败"]).lost, None);
     }
     case("header", "", &["不是 Firebird 数据库"]);
@@ -518,6 +450,7 @@ fn shadow_files_are_never_touched() {
 #[test]
 fn endless_loop_is_stopped() {
     let run = case("loop", "Partial", &["表 ORDERS"]);
+    assert!(run.lost.unwrap() <= 1, "{:?}", run.lost);
     assert!(run.elapsed < Duration::from_secs(60), "{:?}", run.elapsed);
     assert!(run.log.contains("引擎停住"), "{}", run.log);
 }

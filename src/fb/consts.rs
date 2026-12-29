@@ -5,6 +5,14 @@ pub const ISC_ARG_GDS: isize = 1;
 pub const ISC_ARG_CSTRING: isize = 3;
 
 pub const ISC_BUG_CHECK: i32 = 335544333;
+/// 读写错误,包括磁盘写满。
+pub const ISC_IO_ERROR: i32 = 335544344;
+/// 数据库文件损坏。
+pub const ISC_DB_CORRUPT: i32 = 335544335;
+/// 内存不足。
+pub const ISC_VIRMEMEXH: i32 = 335544430;
+/// 读出了 BLOB 的一部分,这一段还没有完。
+pub const ISC_SEGMENT: i32 = 335544366;
 /// BLOB 已读完。
 pub const ISC_SEGSTR_EOF: i32 = 335544367;
 
@@ -53,6 +61,14 @@ pub const ISC_INFO_SVC_LINE: u8 = 62;
 pub const ISC_INFO_ERRORS: [u8; 7] = [54, 55, 56, 57, 58, 59, 60];
 pub const ISC_INFO_DB_SQL_DIALECT: u8 = 62;
 
+pub const ISC_INFO_BLOB_TOTAL_LENGTH: u8 = 6;
+/// 0 是分段,1 是流。
+pub const ISC_INFO_BLOB_TYPE: u8 = 7;
+
+// 新建 BLOB 的参数。
+pub const ISC_BPB_VERSION1: u8 = 1;
+pub const ISC_BPB_TYPE: u8 = 3;
+
 // 连接参数。
 pub const ISC_DPB_VERSION1: u8 = 1;
 pub const ISC_DPB_PAGE_SIZE: u8 = 4;
@@ -73,6 +89,8 @@ pub const ISC_DPB_IGNORE: u8 = 64;
 
 /// 诊断:只检查,不修改。
 pub const VERIFY_DIAGNOSE: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS | ISC_DPB_NO_UPDATE;
+/// 收回没有归属的页,其他一概不动。进程中途结束时会留下这种页,数据没有问题,但校验会算作错误。
+pub const VERIFY_RECLAIM: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS;
 /// 修补:标记或去除损坏的部分。
 pub const VERIFY_MEND: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS | ISC_DPB_REPAIR | ISC_DPB_IGNORE;
 
@@ -80,8 +98,10 @@ pub const VERIFY_MEND: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS | ISC_DPB_REPAIR | I
 pub const ISC_TPB_VERSION3: u8 = 3;
 pub const ISC_TPB_CONCURRENCY: u8 = 2;
 pub const ISC_TPB_NOWAIT: u8 = 7;
+pub const ISC_TPB_READ: u8 = 8;
 pub const ISC_TPB_WRITE: u8 = 9;
 
+pub const DSQL_CLOSE: u16 = 1;
 pub const DSQL_DROP: u16 = 2;
 /// `isc_dsql_fetch` 读完全部行时的返回值。
 pub const FETCH_END: isize = 100;

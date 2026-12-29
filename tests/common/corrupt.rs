@@ -151,6 +151,26 @@ pub fn inflict(path: &Path, table: &str, damage: Damage) -> Lost {
     lost
 }
 
+/// 让一条记录的旧版本指向它自己:引擎读到这里会一直循环。
+pub fn endless_loop(path: &Path, table: &str) {
+    let db = open(path.to_str().unwrap());
+    let id = tables(&db).into_iter().find(|t| t.name == table).unwrap().id;
+    db.close().unwrap();
+    let raw = Raw::read(path);
+    let page = raw.middle_data_page(id);
+    let start = raw.record_data(page, raw.records_on(page, id)[0]).start - RECORD_HEADER_LEN;
+    let line = (0..usize::from(raw.word(page, 22)))
+        .find(|i| usize::from(raw.word(page, 24 + 4 * i)) == start)
+        .unwrap() as u16;
+    let mut content = raw.page(page).to_vec();
+    content[start..start + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+    content[start + 4..start + 8].copy_from_slice(&page.to_le_bytes());
+    content[start + 8..start + 10].copy_from_slice(&line.to_le_bytes());
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start(u64::from(page) * raw.page_size as u64)).unwrap();
+    file.write_all(&content).unwrap();
+}
+
 /// 在另一个副本中删除最后一行,取删除后的主键索引页。它比原来的页少一项,放回原处后就缺了这一行。
 fn index_page_missing_an_entry(source: &Source, path: &Path) -> (u32, Vec<u8>) {
     let Source { raw, table, records, .. } = source;

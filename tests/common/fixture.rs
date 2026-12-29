@@ -8,13 +8,13 @@ use std::{
 };
 
 use fbrepair::fb::{
-    db::{create, Db, Value},
+    db::{attach, create, AttachOpts, Db, Value},
     FbError,
 };
 use sha2::{Digest, Sha256};
 use Value::{Bytes, Double, Int, Null};
 
-use super::{engine, open};
+use super::{engine, open, SYSDBA};
 
 pub struct FixtureOpts {
     /// `ORDERS` 的行数,其他表按比例。
@@ -192,6 +192,65 @@ fn clear_forced_writes(path: &Path) {
     f.write_all(&flags).unwrap();
 }
 
+/// 真实数据库中常见的各种定义,以及删过表、改过字段的历史。
+const RICH: &[&str] = &[
+    "CREATE DOMAIN D_NAME AS VARCHAR(20) DEFAULT 'x' NOT NULL CHECK (VALUE <> 'bad')",
+    "CREATE DOMAIN D_NUM AS NUMERIC(15,2) DEFAULT 0",
+    "CREATE EXCEPTION E_STOP 'stop'",
+    "CREATE ROLE R_CASH", "CREATE ROLE R_BOSS",
+    "CREATE GENERATOR G1", "SET GENERATOR G1 TO 123456", "CREATE GENERATOR G2", "SET GENERATOR G2 TO -5",
+    "CREATE TABLE GONE (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER CHECK (V > 0))",
+    "CREATE TABLE A (ID INTEGER NOT NULL PRIMARY KEY, N D_NAME, M D_NUM, U INTEGER NOT NULL UNIQUE, C INTEGER CHECK (C > 0), C2 INTEGER DEFAULT 7 NOT NULL CHECK (C2 < 100), ARR INTEGER [1:5], B BLOB SUB_TYPE 1, X COMPUTED BY (ID * 2))",
+    "CREATE TABLE B (ID INTEGER NOT NULL PRIMARY KEY, A_ID INTEGER REFERENCES A ON DELETE CASCADE ON UPDATE CASCADE, A2 INTEGER, CONSTRAINT FK2 FOREIGN KEY (A2) REFERENCES A ON DELETE SET NULL)",
+    "CREATE TABLE NOKEY (S VARCHAR(10), T VARCHAR(10))",
+    "CREATE GLOBAL TEMPORARY TABLE TMP1 (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(5) DEFAULT 'q') ON COMMIT DELETE ROWS",
+    "CREATE INDEX IX_EXPR ON A COMPUTED BY (UPPER(N))",
+    "CREATE UNIQUE DESCENDING INDEX IX_UD ON A (U, C)",
+    "CREATE INDEX IX_OFF ON B (A2)", "ALTER INDEX IX_OFF INACTIVE",
+    "CREATE VIEW V1 (K, NN) AS SELECT ID, N FROM A WHERE C > 5 WITH CHECK OPTION",
+    "CREATE VIEW V2 AS SELECT K FROM V1",
+    "CREATE PROCEDURE P1 (I INTEGER, J INTEGER = 5) RETURNS (R INTEGER) AS BEGIN R = I + J; SUSPEND; END",
+    "CREATE PROCEDURE P2 AS DECLARE Z INTEGER; BEGIN SELECT R FROM P1(1) INTO :Z; IF (Z > 1000) THEN EXCEPTION E_STOP; END",
+    "CREATE TRIGGER T_A FOR A BEFORE INSERT OR UPDATE POSITION 3 AS BEGIN IF (NEW.ID IS NULL) THEN NEW.ID = GEN_ID(G1, 1); END",
+    "CREATE TRIGGER T_OFF FOR A INACTIVE AFTER DELETE AS BEGIN END",
+    "CREATE TRIGGER T_DB ON CONNECT AS BEGIN IF (1 = 0) THEN EXCEPTION E_STOP; END",
+    "DECLARE EXTERNAL FUNCTION LOWER2 CSTRING(80) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lower' MODULE_NAME 'ib_udf'",
+    "DECLARE EXTERNAL FUNCTION LPAD2 CSTRING(80), INTEGER, CSTRING(1) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lpad' MODULE_NAME 'ib_udf'",
+    "GRANT SELECT ON A TO PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE (N, M) ON A TO CASHIER WITH GRANT OPTION",
+    "GRANT ALL ON B TO ROLE R_CASH", "GRANT R_CASH TO CASHIER WITH ADMIN OPTION", "GRANT EXECUTE ON PROCEDURE P1 TO PROCEDURE P2",
+    "GRANT EXECUTE ON PROCEDURE P1 TO CASHIER", "GRANT SELECT ON A TO VIEW V1", "GRANT INSERT ON B TO TRIGGER T_A", "GRANT SELECT ON V1 TO PUBLIC",
+    "GRANT REFERENCES (ID) ON A TO CASHIER", "GRANT SELECT ON GONE TO CASHIER",
+    "COMMENT ON TABLE A IS 'table a'",
+    "INSERT INTO A (ID, N, U, C) VALUES (1, 'one', 1, 6)", "INSERT INTO A (ID, N, U, C) VALUES (2, 'two', 2, 7)",
+    "INSERT INTO B VALUES (1, 1, 2)", "INSERT INTO NOKEY VALUES ('a', 'b')", "INSERT INTO NOKEY VALUES ('c', 'd')",
+    "DROP TABLE GONE",
+    "ALTER TABLE NOKEY ADD LATER INTEGER DEFAULT 3 NOT NULL", "ALTER TABLE B ADD D2 D_NAME", "ALTER TABLE NOKEY ALTER LATER TO LATER2",
+    "ALTER TABLE NOKEY DROP T", "INSERT INTO NOKEY VALUES ('e', 9)",
+];
+
+/// 在 `dir` 中新建有这些定义的 `DATA.FDB`,其中有另一个用户的表和过程。
+pub fn rich(dialect: u8, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let path = path.to_str().unwrap();
+    let run = |db: Db, statements: &[&str]| {
+        for sql in statements {
+            db.exec(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        db.close().unwrap();
+    };
+    run(create(&engine().1, path, "SYSDBA", 4096, dialect).unwrap(), RICH);
+    // 另一个用户的表和过程。
+    let bob = AttachOpts { user: "BOB", ..SYSDBA };
+    let own = [
+        "CREATE TABLE BOBS (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER DEFAULT 1)",
+        "GRANT SELECT ON BOBS TO ALICE",
+        "CREATE PROCEDURE BP AS BEGIN END",
+        "GRANT EXECUTE ON PROCEDURE BP TO ALICE",
+    ];
+    run(attach(&engine().1, path, &bob).unwrap(), &own);
+}
+
 /// 一张用户表,以及读取它需要的信息。
 pub struct Table {
     pub name: String,
@@ -212,7 +271,7 @@ struct Column {
 /// 全部用户表,不含视图。
 pub fn tables(db: &Db) -> Vec<Table> {
     let quoted = db.dialect().unwrap() == 3;
-    let ident = |name: &str| if quoted { format!("\"{name}\"") } else { name.to_owned() };
+    let ident = |name: &str| if quoted { format!("\"{}\"", name.replace('"', "\"\"")) } else { name.to_owned() };
     let text = |v: &Value| match v {
         Bytes(b) => String::from_utf8(b.clone()).unwrap(),
         other => panic!("{other:?}"),

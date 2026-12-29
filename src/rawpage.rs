@@ -62,6 +62,47 @@ pub fn candidate_records(
     Ok(found)
 }
 
+/// 一个数据页:属于哪张表,在表中的序号,在文件中的页号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PageRef {
+    pub relation: u16,
+    pub sequence: u32,
+    pub page: u32,
+}
+
+/// 扫描整个文件,列出所有表的数据页,按 `(relation, sequence, page)` 升序。
+/// 末尾不足一页的部分忽略。内存不足时返回错误。
+pub fn data_pages(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Vec<PageRef>> {
+    if !valid_page_size(page_size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut page = vec![0u8; page_size as usize];
+    let mut found = Vec::new();
+    for number in 0u32.. {
+        match f.read_exact(&mut page) {
+            Ok(()) => {
+                let sequence = i32::from_le_bytes([page[16], page[17], page[18], page[19]]);
+                if let (PAGE_TYPE_DATA, Ok(sequence)) = (page[0], u32::try_from(sequence)) {
+                    found.try_reserve(1).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    found.push(PageRef { relation: u16::from_le_bytes([page[20], page[21]]), sequence, page: number });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+/// 一页上某表的候选记录号,升序。不是这张表的数据页时为空。`page` 必须是一整页。
+pub fn records_on(page: &[u8], relation: u16) -> Vec<u64> {
+    let mut found = Vec::new();
+    scan_page(page, relation, &mut found);
+    found
+}
+
 /// `RDB$FILES` 的表编号。它记录影子文件,也记录增量备份(nbackup)用过的差异文件。
 const RDB_FILES: u16 = 10;
 /// `RDB$FILES` 一条记录解压后的长度,以及其中 `RDB$SHADOW_NUMBER` 的位置和序号。
@@ -293,6 +334,39 @@ mod tests {
         index_page[0] = 7;
         file.extend(index_page);
         assert_eq!(scan(file, 128), [2 * max_records_per_page(PS)]);
+    }
+
+    #[test]
+    fn data_pages_are_listed_in_order() {
+        let mut file = vec![0u8; PS as usize];
+        file.extend(data_page(3, 129, &[(100, 0)]));
+        file.extend(data_page(2, 128, &[(100, 0)]));
+        file.extend(data_page(0, 129, &[]));
+        // 同一序号有两页:都列出,由使用者合并。
+        file.extend(data_page(2, 128, &[(100, 0), (200, 0)]));
+        file.extend(data_page(-1, 128, &[(100, 0)]));
+        let mut index_page = data_page(1, 128, &[(100, 0)]);
+        index_page[0] = 7;
+        file.extend(index_page);
+        file.extend_from_slice(&data_page(9, 128, &[(100, 0)])[..600]);
+        let pages = data_pages(&mut Cursor::new(&file), PS).unwrap();
+        let found: Vec<_> = pages.iter().map(|p| (p.relation, p.sequence, p.page)).collect();
+        assert_eq!(found, [(128, 2, 2), (128, 2, 4), (129, 0, 3), (129, 3, 1)]);
+
+        let page = |n: usize| &file[n * PS as usize..][..PS as usize];
+        let per = max_records_per_page(PS);
+        assert_eq!(records_on(page(4), 128), [2 * per, 2 * per + 1]);
+        assert_eq!(records_on(page(4), 129), [] as [u64; 0]);
+        assert_eq!(records_on(page(6), 128), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn data_pages_reports_errors() {
+        let mut file = data_page(0, 128, &[(100, 0)]);
+        file.extend(data_page(1, 128, &[(100, 0)]));
+        let e = data_pages(&mut FailsAfterFirstPage(Cursor::new(file)), PS).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(23));
+        assert_eq!(data_pages(&mut Cursor::new([0; 64]), 1000).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

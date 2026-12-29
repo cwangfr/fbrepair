@@ -16,4 +16,6 @@ pub mod repair;
 #[cfg(windows)]
 pub mod runtime;
 #[cfg(windows)]
+pub mod salvage;
+#[cfg(windows)]
 pub mod worker;

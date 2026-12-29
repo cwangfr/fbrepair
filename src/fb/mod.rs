@@ -107,6 +107,12 @@ api! {
     isc_open_blob: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle, *mut Handle, *const i64) -> isize;
     isc_get_segment: unsafe extern "system" fn(*mut isize, *mut Handle, *mut u16, u16, *mut u8) -> isize;
     isc_close_blob: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+    isc_cancel_blob: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
+    isc_create_blob2: unsafe extern "system" fn(
+        *mut isize, *mut Handle, *mut Handle, *mut Handle, *mut i64, i16, *const u8,
+    ) -> isize;
+    isc_put_segment: unsafe extern "system" fn(*mut isize, *mut Handle, u16, *const u8) -> isize;
+    isc_blob_info: unsafe extern "system" fn(*mut isize, *mut Handle, i16, *const u8, i16, *mut u8) -> isize;
 }
 
 impl Fb {

@@ -2,7 +2,11 @@
 
 use std::mem::{offset_of, size_of};
 
-use super::{consts::*, db::Value, FbError};
+use super::{
+    consts::*,
+    db::{Column, Value},
+    FbError,
+};
 
 /// 与 `sqlda_pub.h` 逐字段一致。
 #[repr(C)]
@@ -50,6 +54,8 @@ pub(super) struct Sqlda {
     cols: Vec<Col>,
     data: Vec<u64>,
     nulls: Vec<i16>,
+    /// 引擎描述的参数类型。绑定时会改动描述区,重复绑定之前要还原,否则会按上一行的类型理解。
+    params: Vec<XSqlVar>,
 }
 
 /// 一列在 `data` 中的位置。引擎写入时按 `XSQLVAR` 的长度,读取时按这里的。
@@ -71,7 +77,7 @@ impl Sqlda {
             (*header).version = SQLDA_VERSION1;
             (*header).sqln = i16::try_from(capacity).expect("列数由引擎以 i16 给出");
         }
-        Sqlda { da, cols: Vec::new(), data: Vec::new(), nulls: Vec::new() }
+        Sqlda { da, cols: Vec::new(), data: Vec::new(), nulls: Vec::new(), params: Vec::new() }
     }
 
     /// 引擎报告的列数,可能超过 `capacity`,此时要按它重新分配并再描述一次。
@@ -115,6 +121,12 @@ impl Sqlda {
         self.cols = cols;
     }
 
+    /// 各列的类型。
+    pub fn columns(&mut self) -> Vec<Column> {
+        let column = |v: &XSqlVar| Column { sqltype: v.sqltype & !1, scale: v.sqlscale, subtype: v.sqlsubtype };
+        vars(&mut self.da).iter().map(column).collect()
+    }
+
     /// 取出引擎刚写入的一行。
     pub fn row(&self) -> Result<Vec<Value>, FbError> {
         self.cols
@@ -155,6 +167,11 @@ impl Sqlda {
             return Err(FbError::ours(format!("语句需要 {count} 个参数,给出了 {} 个", params.len())));
         }
         assert!(count <= self.capacity(), "应先按参数个数分配");
+        if self.params.is_empty() {
+            self.params = vars(&mut self.da).to_vec();
+        } else {
+            vars(&mut self.da).copy_from_slice(&self.params);
+        }
         let mut encoded = Vec::new();
         for (var, param) in vars(&mut self.da).iter_mut().zip(params) {
             encoded.push(encode(var, param)?);

@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{
-    repair::{repair, Outcome, Single, Status},
+    repair::{repair, Outcome, Single, Status, SALVAGING},
     runtime::wide,
 };
 
@@ -173,7 +173,12 @@ impl App {
                 None => return,
             };
             match msg {
-                Ok(Msg::Step(step)) => self.log.appendln(&step),
+                Ok(Msg::Step(step)) => {
+                    if step.starts_with(SALVAGING) {
+                        self.log.set_text(without_last_progress(&self.log.text()));
+                    }
+                    self.log.appendln(&step);
+                }
                 Ok(Msg::Done(result)) => {
                     *self.running.borrow_mut() = None;
                     self.busy(false);
@@ -265,5 +270,26 @@ impl App {
         self.start.set_enabled(!on);
         self.start.set_text(if on { "正在修复,请等待…" } else { "开始修复" });
         self.bar.set_marquee(on, 30);
+    }
+}
+
+/// 最后一行是逐表抢救的进度时去掉它,换成新的:大库要抢救几个小时,每 2 秒就有一行。
+fn without_last_progress(text: &str) -> &str {
+    let last = text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+    if text[last..].starts_with(SALVAGING) { &text[..last] } else { text }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_latest_salvage_progress_is_kept() {
+        let line = format!("{SALVAGING}ORDERS(第 1 张,共 2 张):已复制 5 条\r\n");
+        assert_eq!(without_last_progress(&format!("准备\r\n{line}")), "准备\r\n");
+        assert_eq!(without_last_progress(&line), "");
+        let done = format!("{line}正在检查\r\n");
+        assert_eq!(without_last_progress(&done), done);
+        assert_eq!(without_last_progress(""), "");
     }
 }
