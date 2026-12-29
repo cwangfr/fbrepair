@@ -638,9 +638,31 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
 
 const OFFLINE: &str = "原库处于离线(停用)状态,软件可能因此打不开它。";
 const SHADOW: &str = "这个数据库带有(或曾经带有)影子文件,本工具处理不了,请联系技术人员。\n\
-                      如果影子文件早已删除,技术人员可以用 gbak 备份并恢复一次,清除残留的记录。";
+                      如果影子文件早已删除,技术人员可以用 gbak 备份并恢复一次,清除残留的记录。\n\
+                      如果 gbak 提示找不到影子文件,先在数据库的副本上运行 gfix -kill。";
 /// 引擎日志最多抄录这么多行:损坏严重时每条坏记录都有一行。
 const LOG_LINES: usize = 5000;
+
+/// 根据校验时的引擎日志判断系统索引是否损坏。`index` 是校验计数中的索引错误数。
+///
+/// 每个索引错误在日志中都有一行,写明所在的表。行数不够(日志没有写全或读不出来)时,当作损坏。
+fn system_index_damaged(log: impl BufRead, index: u64, mut note: impl FnMut(&str)) -> bool {
+    let (mut named, mut in_system) = (0, false);
+    // 日志可能很大,逐行处理,不整个读入内存。
+    for (n, line) in log.split(b'\n').enumerate() {
+        let Ok(line) = line else {
+            named = 0;
+            break;
+        };
+        let line = String::from_utf8_lossy(&line);
+        named += u64::from(line.contains("in table "));
+        in_system |= line.contains("in table RDB$");
+        if n < LOG_LINES {
+            note(line.trim_end());
+        }
+    }
+    index > 0 && (in_system || named < index)
+}
 
 /// 读大文件时随时可以取消。
 struct Cancellable<'a>(File, &'a AtomicBool);
@@ -714,25 +736,13 @@ impl Ctx<'_> {
         let engine_log = self.rt.dir.join("firebird.log");
         let _ = fs::remove_file(&engine_log);
         let errors = self.verify("verify", &work)?;
-        let (mut named, mut in_system) = (false, false);
-        if let Ok(f) = File::open(&engine_log) {
-            // 日志可能很大,逐行处理,不整个读入内存。读到一半出错时,当作不知道是哪个表。
-            for (n, line) in BufReader::new(f).split(b'\n').enumerate() {
-                let Ok(line) = line else {
-                    named = false;
-                    break;
-                };
-                let line = String::from_utf8_lossy(&line);
-                named |= line.contains("in table ");
-                in_system |= line.contains("in table RDB$");
-                if n < LOG_LINES {
-                    self.note(line.trim_end());
-                }
-            }
-        }
+        let index = errors.map_or(0, |e| e.index);
+        let log = File::open(&engine_log).map(BufReader::new);
         // 备份要经过系统索引查找各种定义,这些索引缺了内容,就会悄悄漏掉一部分,逐项核对也未必都能发现。
-        let system = errors.is_some_and(|e| e.index > 0)
-            && (in_system || !named);
+        let system = match log {
+            Ok(log) => system_index_damaged(log, index as u64, |line| self.note(line)),
+            Err(_) => index > 0,
+        };
 
         self.step("正在尝试直接备份并恢复…");
         let mut best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", &base)?;
@@ -1199,5 +1209,24 @@ impl Outcome {
             return Err(format!("替换失败:{e}。{state}\n修复后的数据库在:{}", new.display()));
         }
         Ok(backup)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_engine_log_counts_as_system_damage() {
+        const USER: &str = "\tIndex 1 is corrupt (record 7 have missing entries) in table ORDERS (130)\n";
+        const SYSTEM: &str = "\tIndex 1 is corrupt (record 7 have missing entries) in table RDB$FUNCTION_ARGUMENTS (15)\n";
+        let damaged = |log: &str, index| system_index_damaged(log.as_bytes(), index, |_| ());
+        assert!(!damaged("", 0));
+        assert!(!damaged(USER, 1));
+        assert!(damaged(SYSTEM, 1));
+        assert!(damaged(&format!("{USER}{SYSTEM}"), 2));
+        // 日志是空的,或者少了一行。
+        assert!(damaged("", 1));
+        assert!(damaged(USER, 2));
     }
 }
