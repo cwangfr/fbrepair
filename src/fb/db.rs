@@ -180,6 +180,16 @@ impl Db<'_> {
         Ok(rows)
     }
 
+    /// 读出一个 BLOB 的全部内容。`id` 是查询这一列得到的 [`Value::Int`]。
+    ///
+    /// 内容原样返回,不经过字符集转换。数组不能这样读。
+    pub fn read_blob(&self, id: i64) -> Result<Vec<u8>, FbError> {
+        let tx = Transaction::start(self)?;
+        let content = tx.read_blob(id)?;
+        tx.commit()?;
+        Ok(content)
+    }
+
     /// 断开连接并报告错误。修补之后应当用它,而不是依赖 Drop:引擎在断开时才写完全部改动。
     pub fn close(self) -> Result<(), FbError> {
         self.detach()
@@ -264,6 +274,47 @@ impl<'d> Transaction<'d> {
             }
         }
         Ok(rows)
+    }
+}
+
+impl Transaction<'_> {
+    fn read_blob(&self, id: i64) -> Result<Vec<u8>, FbError> {
+        let fb = self.db.fb;
+        let blob = Blob { fb, handle: Cell::new(0) };
+        // SAFETY: 各句柄有效;id 是 8 字节的 BLOB 标识,与 ISC_QUAD 的内存布局相同。
+        fb.call(|status| unsafe {
+            (fb.api.isc_open_blob)(status, self.db.handle.as_ptr(), self.handle.as_ptr(), blob.handle.as_ptr(), &id)
+        })?;
+        let mut content = Vec::new();
+        // 一段的长度以 u16 表示,所以每段总能一次读完。
+        let mut segment = vec![0u8; usize::from(u16::MAX)];
+        loop {
+            let mut len = 0u16;
+            // SAFETY: BLOB 已打开;缓冲区长度如实传入。
+            let result = fb.call(|status| unsafe {
+                (fb.api.isc_get_segment)(status, blob.handle.as_ptr(), &mut len, u16::MAX, segment.as_mut_ptr())
+            });
+            match result {
+                Ok(()) => content.extend_from_slice(&segment[..usize::from(len)]),
+                Err(e) if e.gds.first() == Some(&ISC_SEGSTR_EOF) => return Ok(content),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// 一个打开的 BLOB。Drop 时关闭。
+struct Blob<'f> {
+    fb: &'f Fb,
+    handle: Cell<Handle>,
+}
+
+impl Drop for Blob<'_> {
+    fn drop(&mut self) {
+        if self.handle.get() != 0 {
+            // SAFETY: 句柄由引擎给出,只关闭一次。只读打开,关闭失败不影响已读出的内容。
+            let _ = self.fb.call(|status| unsafe { (self.fb.api.isc_close_blob)(status, self.handle.as_ptr()) });
+        }
     }
 }
 

@@ -5,6 +5,8 @@ pub const ISC_ARG_GDS: isize = 1;
 pub const ISC_ARG_CSTRING: isize = 3;
 
 pub const ISC_BUG_CHECK: i32 = 335544333;
+/// BLOB 已读完。
+pub const ISC_SEGSTR_EOF: i32 = 335544367;
 
 // 服务参数。
 pub const ISC_SPB_VERSION: u8 = 2;

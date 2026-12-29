@@ -1,70 +1,19 @@
 //! 引擎服务与 SQL 封装。
 #![cfg(windows)]
 
-use std::{
-    env, fs,
-    path::PathBuf,
-    process,
-    sync::OnceLock,
-};
+mod common;
 
-use fbrepair::{
-    fb::{
-        consts::*,
-        db::{attach, create, AttachOpts, Db, ErrCounts, Value},
-        loaded_modules,
-        svc::{backup, bring_online, restore},
-        Fb,
-    },
-    runtime::{cleanup_stale, Runtime},
+use std::{fs, path::PathBuf};
+
+use common::{engine, open, Dir, SYSDBA};
+use fbrepair::fb::{
+    consts::*,
+    db::{attach, create, AttachOpts, Db, ErrCounts, Value},
+    loaded_modules,
+    svc::{backup, bring_online, restore},
 };
 use sha2::{Digest, Sha256};
 use Value::{Bytes, Double, Int, Null};
-
-/// 引擎加载后不能卸载,环境变量也属于整个进程,所以各测试共用一份。
-/// 运行目录在进程结束后才能删除,由下次运行清理。
-fn engine() -> &'static (Runtime, Fb) {
-    static ENGINE: OnceLock<(Runtime, Fb)> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        cleanup_stale().unwrap();
-        let rt = Runtime::extract().unwrap();
-        let fb = Fb::load(&rt.dir).unwrap();
-        (rt, fb)
-    })
-}
-
-/// 一个测试专用的临时目录。
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = env::temp_dir().join(format!("fbrepair-api-{}-{name}", process::id()));
-        // Wine 中进程号会重复,上次失败的运行可能留下同名目录。
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Dir(dir)
-    }
-
-    fn file(&self, name: &str) -> String {
-        self.0.join(name).to_str().unwrap().to_owned()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let result = fs::remove_dir_all(&self.0);
-        // 文件仍被占用说明有句柄没有释放。
-        if !std::thread::panicking() {
-            result.unwrap();
-        }
-    }
-}
-
-const SYSDBA: AttachOpts = AttachOpts { user: "SYSDBA", verify: None, no_gc: false, no_db_triggers: false };
-
-fn open(path: &str) -> Db<'static> {
-    attach(&engine().1, path, &SYSDBA).unwrap()
-}
 
 fn new_db(path: &str) -> Db<'static> {
     create(&engine().1, path, "SYSDBA", 4096, 3).unwrap()
@@ -174,6 +123,21 @@ fn sql_roundtrip() {
     assert!(matches!(blobs[0][0], Int(id) if id != 0), "{blobs:?}");
     assert_eq!(blobs[0][1], Bytes(b"\xe9t\xe9".to_vec()));
     assert_eq!(blobs[1], [Null, Null]);
+
+    // 内容:没有内容的、一段的、多段且超过 64 KB 的。
+    db.exec("UPDATE T SET TXT = '' WHERE ID = 3").unwrap();
+    let id = |n: i64| match db.query("SELECT TXT FROM T WHERE ID = ?", &[Int(n)]).unwrap()[0][0] {
+        Int(id) => id,
+        ref other => panic!("{other:?}"),
+    };
+    assert_eq!(db.read_blob(id(3)).unwrap(), b"");
+    assert_eq!(db.read_blob(id(1)).unwrap(), b"\xe9t\xe9");
+    let part: Vec<u8> = (0..30000u32).map(|i| (i * i / 7 + i) as u8).collect();
+    db.query("UPDATE T SET TXT = ? WHERE ID = 1", &[Bytes(part.clone())]).unwrap();
+    db.exec("UPDATE T SET TXT = TXT || TXT || TXT WHERE ID = 1").unwrap();
+    assert!(db.read_blob(id(1)).unwrap() == part.repeat(3));
+    // 不存在的标识必须报错,不能当成空内容。
+    assert!(db.read_blob(i64::MAX).is_err());
 
     // 列数超过初次分配的描述区。
     let many: Vec<String> = (0..300).map(|i| i.to_string()).collect();

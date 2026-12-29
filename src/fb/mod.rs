@@ -42,7 +42,7 @@ pub struct Fb {
     _lib: ManuallyDrop<Library>,
 }
 
-/// 连接、事务、语句、服务的句柄。0 表示没有。
+/// 连接、事务、语句、BLOB、服务的句柄。0 表示没有。
 type Handle = u32;
 
 /// `ISC_TEB`
@@ -103,10 +103,17 @@ api! {
     isc_dsql_execute: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle, u16, *mut XSqlda) -> isize;
     isc_dsql_fetch: DescribeFn;
     isc_dsql_free_statement: unsafe extern "system" fn(*mut isize, *mut Handle, u16) -> isize;
+
+    isc_open_blob: unsafe extern "system" fn(*mut isize, *mut Handle, *mut Handle, *mut Handle, *const i64) -> isize;
+    isc_get_segment: unsafe extern "system" fn(*mut isize, *mut Handle, *mut u16, u16, *mut u8) -> isize;
+    isc_close_blob: unsafe extern "system" fn(*mut isize, *mut Handle) -> isize;
 }
 
 impl Fb {
     /// 校验 `runtime_dir` 中的全部引擎文件,然后加载其中的 `fbembed.dll`。
+    ///
+    /// 同时使用引擎的进程必须共用一个 `runtime_dir`:锁目录不同时,先连接过数据库的进程结束之前,
+    /// 后一个进程会一直停在第一次连接上(在 Wine 和 Windows 10 上实测),即使两者打开的是不同的数据库。
     pub fn load(runtime_dir: &Path) -> Result<Fb, FbError> {
         if !runtime_dir.is_absolute() {
             return Err(FbError::ours(format!("运行目录必须是绝对路径: {}", runtime_dir.display())));
