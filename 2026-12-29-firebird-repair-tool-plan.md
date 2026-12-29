@@ -387,7 +387,7 @@ pub struct JobCtx<'a> { pub rt:&'a Runtime, pub dir:&'a Path, pub cancel:&'a Ato
 #[test] fn duplicate_rows_never_created()    // 崩溃续跑后,无主键的表也没有重复行
 ```
 - [ ] **Step 2:** `SalvageSchema`:仅结构备份并恢复(0x800C / 0x2304),`bring_online`,停用用户触发器(仅 `RDB$SYSTEM_FLAG = 0`;CHECK 约束由系统触发器实现,必须保持启用)。跳过视图、外部表、临时表。
-- [ ] **Step 3:** `SalvageTable`:候选记录号来自 `candidate_records`,**始终按 DB_KEY 升序逐条读取**。这样续跑位置明确,也不会重复。每 1000 条提交,提交成功后才发 `Checkpoint`。普通读错误在进程内跳过并计入 `unreadable`。
+- [ ] **Step 3:** `SalvageTable`:候选记录号来自 `candidate_records`,**始终按 DB_KEY 升序逐条读取**。这样续跑位置明确,也不会重复。每 1000 条提交,提交成功后才发 `Checkpoint`。普通读错误在进程内跳过并计入 `unreadable`。 候选记录号读不到行是正常情况(记录确实已删除,或插入没有提交),不计入 `unreadable`;只有引擎报错的才计入。
   - 进程崩溃或 bugcheck 时,父进程以 `resume_after = checkpoint`、`careful = true` 重启。careful 模式在读每条之前发 `Trying`,每条单独提交,越过上次的 1000 条区间后恢复批量。若 careful 模式再次崩溃,且 `trying` 与上次相同,则以 `resume_after = trying` 跳过该条。
   - 此处与设计略有不同:设计是先顺序读,遇到坏处再改用 DB_KEY。统一用 DB_KEY 可避免两种读法切换时重复或遗漏。
   - 方言 3 的标识符加双引号并转义;方言 1 不加。
