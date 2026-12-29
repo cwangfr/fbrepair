@@ -59,16 +59,19 @@ const RDB_RELATIONS: u16 = 6;
 
 const RECORD_HEADER_LEN: usize = 13;
 // 记录头中的标志。
+const DELETED: u16 = 1;
 const CHAIN: u16 = 2;
 const FRAGMENT: u16 = 4;
 
-/// 损坏数据库中的一张表。数据库必须是正常的、没有影子文件,并且没有打开。
+/// 损坏数据库中的一张表。数据库必须是刚由 `build` 建好的、没有影子文件,并且没有打开。
+///
+/// 引擎只打开副本:每次连接和每个事务都会改动文件,会使损坏的位置与预期不同。
 pub fn inflict(path: &Path, table: &str, damage: Damage) -> Lost {
-    // 必须在打开之前复制。
+    assert!(!path.with_extension("SHD").exists(), "副本会写入原库的影子文件");
+    let raw = Raw::read(path);
     let copy = path.with_extension("TMP");
     fs::copy(path, &copy).unwrap();
-    let raw = Raw::read(path);
-    let db = open(path.to_str().unwrap());
+    let db = open(copy.to_str().unwrap());
     let table = tables(&db).into_iter().find(|t| t.name == table).unwrap_or_else(|| panic!("没有表 {table}"));
     let source = Source { raw: &raw, db: &db, table: &table, records: raw.records(table.id) };
     let zero = vec![0u8; raw.page_size];
@@ -76,7 +79,7 @@ pub fn inflict(path: &Path, table: &str, damage: Damage) -> Lost {
 
     let (lost, content) = match damage {
         Damage::IndexGarbage => {
-            let (page, content) = index_page_missing_an_entry(&source, &copy);
+            let (page, content) = index_page_missing_an_entry(&source, path);
             (lost(page, Some(Vec::new())), content)
         }
         Damage::IndexCrash => {
@@ -148,9 +151,11 @@ pub fn inflict(path: &Path, table: &str, damage: Damage) -> Lost {
     lost
 }
 
-/// 在 `copy` 中删除最后一行,取删除后的主键索引页。它比原来的页少一项,放回原处后就缺了这一行。
-fn index_page_missing_an_entry(source: &Source, copy: &Path) -> (u32, Vec<u8>) {
+/// 在另一个副本中删除最后一行,取删除后的主键索引页。它比原来的页少一项,放回原处后就缺了这一行。
+fn index_page_missing_an_entry(source: &Source, path: &Path) -> (u32, Vec<u8>) {
     let Source { raw, table, records, .. } = source;
+    let copy = &path.with_extension("TM2");
+    fs::copy(path, copy).unwrap();
     let copy_path = copy.to_str().unwrap();
     let db = open(copy_path);
     let last = Value::Bytes(db_key(table.id, *records.last().unwrap()).to_vec());
@@ -160,11 +165,12 @@ fn index_page_missing_an_entry(source: &Source, copy: &Path) -> (u32, Vec<u8>) {
     let db = open(copy_path);
     table.read_raw(&db).unwrap();
     db.close().unwrap();
-    let copy = Raw::read(copy);
+    let changed_raw = Raw::read(copy);
+    fs::remove_file(copy).unwrap();
     // 页头 16 字节中有修改次数,不比较。
-    let changed = |&page: &u32| raw.page(page)[16..] != copy.page(page)[16..];
+    let changed = |&page: &u32| raw.page(page)[16..] != changed_raw.page(page)[16..];
     let page = raw.index_leaves(table.id).into_iter().find(changed).expect("索引项没有清除");
-    (page, copy.page(page).to_vec())
+    (page, changed_raw.page(page).to_vec())
 }
 
 /// 损坏之前的一张表:文件内容,以及经引擎读取的途径。
@@ -276,14 +282,14 @@ impl Raw {
         self.of_type(page_type).into_iter().filter(|&p| self.word(p, at) == table).collect()
     }
 
-    /// 有记录的数据页。
+    /// 全部数据页,包括只有 BLOB 或记录片段的。
     fn data_pages(&self, table: u16) -> Vec<u32> {
-        let pages = self.of_table(DATA_PAGE, 20, table);
-        pages.into_iter().filter(|&p| !self.records_on(p, table).is_empty()).collect()
+        self.of_table(DATA_PAGE, 20, table)
     }
 
     fn middle_data_page(&self, table: u16) -> u32 {
-        let pages = self.data_pages(table);
+        let mut pages = self.data_pages(table);
+        pages.retain(|&p| !self.records_on(p, table).is_empty());
         pages[pages.len() / 2]
     }
 
@@ -322,6 +328,11 @@ impl Raw {
         let entry = 24 + 4 * (record % self.per_page()) as usize;
         let offset = usize::from(self.word(page, entry));
         offset + RECORD_HEADER_LEN..offset + usize::from(self.word(page, entry + 2))
+    }
+
+    /// 带有“已删除”标志的记录数。
+    pub fn deleted(&self, table: u16) -> usize {
+        self.data_pages(table).iter().flat_map(|&p| self.flags(p)).filter(|f| f & DELETED != 0).count()
     }
 
     /// 数据页上每一项的记录标志。

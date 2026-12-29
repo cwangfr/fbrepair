@@ -8,10 +8,11 @@ mod common;
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
-    process::{self, Command},
+    process::{self, Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -152,7 +153,8 @@ fn data_damage_is_not_index_only() {
         // 打不开也算通过:不会被误认为只有索引损坏。
         match verify(&f.path) {
             Ok(counts) => assert!(counts.total() > 0 && !counts.index_only(), "{damage:?}: {counts:?}"),
-            Err(e) => println!("{damage:?}: {:?} {}", e.gds, e.text.replace('\n', " | ")),
+            // isc_db_corrupt:文件损坏。
+            Err(e) => assert!(e.gds.contains(&335544335), "{damage:?}: {e:?}"),
         }
     }
 }
@@ -205,7 +207,9 @@ fn file_level_damage_is_visible() {
     let before = fs::read(&f.path).unwrap();
     let page = inflict(&f.path, "ORDERS", Damage::IndexCrash).pages[0] as usize * 4096;
     let after = fs::read(&f.path).unwrap();
-    assert!(after[page..][..34] == before[page..][..34] && after[page + 34..page + 4096].iter().all(|&b| b == 0xA5));
+    assert!(after[page + 34..page + 4096].iter().all(|&b| b == 0xA5));
+    // 除此之外一个字节也没有变:造损坏时引擎只打开副本。
+    assert!(after[..page + 34] == before[..page + 34] && after[page + 4096..] == before[page + 4096..]);
 }
 
 // ---- 以 DB_KEY 读取 ----
@@ -317,6 +321,46 @@ fn db_key_reads_every_row() {
     }
 }
 
+/// 写入程序中途被强制结束或断电:没有提交的删除不算数,这些行仍然有效,抢救时不能漏掉。
+#[test]
+fn db_key_reads_rows_of_unfinished_delete() {
+    let dir = Dir::new("unfinished");
+    let f = build(&dir.0, FixtureOpts::default());
+    let ready = dir.0.join("ready");
+    let mut child = spawn("unfinished_writer", &[(DB, f.path.as_os_str()), (OUT, ready.as_os_str())]);
+    wait_for(&mut child, |c| {
+        assert!(c.try_wait().unwrap().is_none(), "子进程提前结束");
+        ready.exists().then_some(())
+    });
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    for (name, deleted) in [("AUDIT_LOG", 42), ("CUSTOMERS", 1)] {
+        // 删除的标记确实已写入文件,而引擎仍能读出这些行。
+        assert_eq!(Raw::read(&f.path).deleted(table(&f.path, name).id), deleted, "{name}");
+        let db = attach_as(&f.path, &READ).unwrap();
+        let count = scalar(&db, &format!("SELECT COUNT(*) FROM {name}"));
+        assert_eq!(count, Int(f.expected[name].len() as i64), "{name}");
+    }
+    assert_db_key_equals_scan(&f, "未完成的删除");
+}
+
+/// 删除几行但不提交,另外提交同一些页上的改动,使这些页写入文件。然后等待父进程结束它。
+#[test]
+#[ignore = "由 db_key_reads_rows_of_unfinished_delete 在子进程中运行"]
+fn unfinished_writer() {
+    let Some(runtime) = env::var_os(RUNTIME) else { return };
+    let [path, ready] = [DB, OUT].map(|name| env::var(name).unwrap());
+    let fb = Fb::load(runtime.as_ref()).unwrap();
+    let db = attach(&fb, &path, &SYSDBA).unwrap();
+    db.exec_unfinished("DELETE FROM AUDIT_LOG WHERE EVENT LIKE 'lot%3'").unwrap();
+    db.exec_unfinished("DELETE FROM CUSTOMERS WHERE ID = 1000").unwrap();
+    db.exec("UPDATE AUDIT_LOG SET SOURCE = 'X' WHERE EVENT LIKE 'lot%4'").unwrap();
+    db.exec("UPDATE CUSTOMERS SET CITY = 'Nice' WHERE ID BETWEEN 990 AND 999").unwrap();
+    fs::write(ready, "").unwrap();
+    sleep(Duration::from_secs(120));
+}
+
 /// `reading` 按 `Fixture::expected` 的方式整理:没有主键的表以损坏前的顺序号代替。
 fn by_key(rows: &[(u64, Option<i64>, RowHash)], records: &[u64]) -> BTreeMap<i64, RowHash> {
     let key = |record, key: Option<i64>| key.unwrap_or_else(|| records.binary_search(&record).unwrap() as i64);
@@ -408,36 +452,45 @@ fn db_key_skips_bad_row() {
     }
 }
 
-const READER: [&str; 5] = [
-    "FBREPAIR_TEST_RUNTIME",
-    "FBREPAIR_TEST_DB",
-    "FBREPAIR_TEST_TABLE",
-    "FBREPAIR_TEST_START",
-    "FBREPAIR_TEST_OUT",
-];
+// 传给子进程的环境变量。
+const RUNTIME: &str = "FBREPAIR_TEST_RUNTIME";
+const DB: &str = "FBREPAIR_TEST_DB";
+const TABLE: &str = "FBREPAIR_TEST_TABLE";
+const START: &str = "FBREPAIR_TEST_START";
+const OUT: &str = "FBREPAIR_TEST_OUT";
 
-/// 在子进程中运行 [`reader`]。读到坏记录后它就结束。
-fn run_reader(db: &Path, table: &str, start: usize, out: &Path) {
-    let start = start.to_string();
-    let runtime = engine().0.dir.as_os_str();
-    let values = [runtime, db.as_os_str(), table.as_ref(), start.as_ref(), out.as_os_str()];
-    let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "reader", "--ignored", "--nocapture"])
-        .envs(READER.iter().zip(values))
-        .stdout(process::Stdio::null())
+/// 在子进程中只运行 `test` 这一个测试,与父进程共用运行目录。
+fn spawn(test: &str, vars: &[(&str, &OsStr)]) -> Child {
+    Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--nocapture"])
+        .env(RUNTIME, &engine().0.dir)
+        .envs(vars.iter().copied())
+        .stdout(Stdio::null())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+/// 等到 `done` 返回 `Some`;超时则结束子进程并报错。
+fn wait_for<T>(child: &mut Child, mut done: impl FnMut(&mut Child) -> Option<T>) -> T {
     let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
+    loop {
+        if let Some(result) = done(child) {
+            return result;
         }
         if started.elapsed() > Duration::from_secs(60) {
             child.kill().unwrap();
             panic!("子进程没有结束");
         }
         sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+/// 在子进程中运行 [`reader`]。读到坏记录后它就结束。
+fn run_reader(db: &Path, table: &str, start: usize, out: &Path) {
+    let start = start.to_string();
+    let vars = [(DB, db.as_os_str()), (TABLE, table.as_ref()), (START, start.as_ref()), (OUT, out.as_os_str())];
+    let mut child = spawn("reader", &vars);
+    let status = wait_for(&mut child, |c| c.try_wait().unwrap());
     assert!(status.success(), "{status}");
 }
 
@@ -446,8 +499,8 @@ fn run_reader(db: &Path, table: &str, start: usize, out: &Path) {
 #[ignore = "由 db_key_skips_bad_row 在子进程中运行"]
 fn reader() {
     // 单独运行时没有要读的数据库。
-    let Some(runtime) = env::var_os(READER[0]) else { return };
-    let [path, name, start, out] = [1, 2, 3, 4].map(|i| env::var(READER[i]).unwrap());
+    let Some(runtime) = env::var_os(RUNTIME) else { return };
+    let [path, name, start, out] = [DB, TABLE, START, OUT].map(|name| env::var(name).unwrap());
     // 必须与父进程共用运行目录,见 Fb::load。
     let fb = Fb::load(runtime.as_ref()).unwrap();
     let db = attach(&fb, &path, &READ).unwrap();
@@ -463,7 +516,7 @@ fn reader() {
             Err(e) => {
                 assert!(e.is_bugcheck(), "{e}");
                 writeln!(out, "{record} bugcheck {}", e.text.replace('\n', " | ")).unwrap();
-                // 不断开连接:bugcheck 之后不再调用引擎。
+                // 不断开连接,直接结束。出错的语句和事务在返回之前已经释放过,那也调用了引擎。
                 process::exit(0);
             }
         }

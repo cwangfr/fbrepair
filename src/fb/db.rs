@@ -200,6 +200,15 @@ impl Db<'_> {
         Ok(rows)
     }
 
+    /// 执行一条语句,事务既不提交也不回滚,直到进程结束。
+    #[cfg(feature = "test-hooks")]
+    pub fn exec_unfinished(&self, sql: &str) -> Result<(), FbError> {
+        let tx = Transaction::start(self)?;
+        tx.query(sql, &[])?;
+        std::mem::forget(tx);
+        Ok(())
+    }
+
     /// 读出一个 BLOB 的全部内容。`id` 是查询这一列得到的 [`Value::Int`]。
     ///
     /// 内容原样返回,不经过字符集转换。数组不能这样读。
@@ -315,7 +324,14 @@ impl Transaction<'_> {
                 (fb.api.isc_get_segment)(status, blob.handle.as_ptr(), &mut len, u16::MAX, segment.as_mut_ptr())
             });
             match result {
-                Ok(()) => content.extend_from_slice(&segment[..usize::from(len)]),
+                Ok(()) => {
+                    // 大 BLOB 可能放不进 32 位进程的内存,此时报错而不是中止进程。
+                    let len = usize::from(len);
+                    content
+                        .try_reserve(len)
+                        .map_err(|_| FbError::ours(format!("内存不足,读不出 BLOB(已读 {} 字节)", content.len())))?;
+                    content.extend_from_slice(&segment[..len]);
+                }
                 Err(e) if e.gds.first() == Some(&ISC_SEGSTR_EOF) => return Ok(content),
                 Err(e) => return Err(e),
             }

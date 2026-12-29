@@ -184,7 +184,7 @@ pub fn candidate_records(f:&mut (impl Read+Seek), page_size:u16, relation_id:u16
 
 页格式(均小端):公共页头 16 字节,首字节是页类型。文件头:页大小 @16、ODS @18(高位 0x8000 为 Firebird 标志)、flags @42、次版本 @62、可变数据 @96;其中项类型 3 表示有后续文件,0 为结束,每项为"类型、长度、数据"。flags:强制写入 0x2、只读 0x200、备份状态掩码 0xC00、关闭掩码 0x1080。数据页(类型 5):序号 @16(i32)、表号 @20(u16)、行数 @22(u16),行目录从 @24 起,每项 `offset u16, length u16`。
 
-记录号 = `页序号 × max_records_per_page + 行号`。`db_key` 编码的是**记录号 + 1**:字节 0–1 表号,2 为 0,3 为高 8 位,4–7 为低 32 位。候选行须 offset 非 0,且记录头 flags(行内偏移 10,u16)不含 deleted 1、chain 2、fragment 4、blob 16。
+记录号 = `页序号 × max_records_per_page + 行号`。`db_key` 编码的是**记录号 + 1**:字节 0–1 表号,2 为 0,3 为高 8 位,4–7 为低 32 位。候选行须 offset 非 0,且记录头 flags(行内偏移 10,u16)不含 chain 2、fragment 4、blob 16。含 deleted 1 的仍是候选:删除它的事务可能没有提交,该行仍然有效;真正删除了的,按 DB_KEY 查询时没有结果。
 
 - [ ] **Step 1:** 写失败测试:
 ```rust
@@ -225,7 +225,7 @@ pub fn inflict(db:&Path, table:&str, d:Damage) -> Lost;  // Lost{ pages:Vec<u32>
 #[test] fn db_key_reads_every_row()     // 健康库:对每个候选记录号执行 WHERE RDB$DB_KEY = ?,结果集合 == 全表扫描
 #[test] fn db_key_skips_bad_page()      // DataPageZeroed:逐个查询,每次出错后重新连接;读出的行 == 全部 − 受损页上的行
 ```
-- [ ] **Step 4:** Run: `scripts/dev.sh test-win gate_`。Expected: 全部 PASS。若 `db_key_*` 失败,停止并向用户报告,修改设计后再继续。Commit。
+- [ ] **Step 4:** Run: `scripts/dev.sh test-win gate_dbkey`。Expected: 全部 PASS。若 `db_key_*` 失败,停止并向用户报告,修改设计后再继续。Commit。
 
 ---
 

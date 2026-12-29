@@ -10,8 +10,11 @@ const PAGE_TYPE_DATA: u8 = 5;
 const DIR_START: usize = 24;
 /// 记录头长度(到行数据为止)。
 const RECORD_HEADER_LEN: usize = 13;
-/// deleted、chain、fragment、blob:这些行不是一条记录的主体。
-const NOT_PRIMARY: u16 = 1 | 2 | 4 | 16;
+/// chain、fragment、blob:这些行不是一条记录的主体。
+///
+/// deleted(1)不在其中:删除它的事务可能没有提交(程序崩溃、断电),那么这一行仍然有效。
+/// 真正删除了的,引擎按 DB_KEY 查询时会说没有这一行。
+const NOT_PRIMARY: u16 = 2 | 4 | 16;
 /// DB_KEY 用 40 位保存“记录号 + 1”。
 const MAX_RECORD_NO: u64 = (1 << 40) - 2;
 
@@ -134,8 +137,10 @@ mod tests {
     fn scan_skips_non_primary_rows() {
         let rows = [(100, 0), (200, 2), (300, 4), (400, 16), (500, 8)];
         assert_eq!(scan(data_page(0, 128, &rows), 128), [0, 4]);
-        // deleted 和空目录项。
-        assert_eq!(scan(data_page(0, 128, &[(100, 1), (0, 0), (300, 0)]), 128), [2]);
+        // 空目录项。
+        assert_eq!(scan(data_page(0, 128, &[(0, 0), (300, 0)]), 128), [1]);
+        // 带 deleted 标志的仍是候选,除非它同时是旧版本。
+        assert_eq!(scan(data_page(0, 128, &[(100, 1), (200, 1 | 2), (300, 0)]), 128), [0, 2]);
     }
 
     #[test]
