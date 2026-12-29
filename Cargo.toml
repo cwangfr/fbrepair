@@ -30,6 +30,7 @@ sha2 = "=0.10.9"
 [target.'cfg(windows)'.dependencies]
 libloading = "=0.8.6"
 # 默认 features 含 plotters(连带 wasm-bindgen、tokio),只开界面需要的。
+# 它间接依赖的 unicode-segmentation 在 Cargo.lock 中固定为 1.12.0:更新的版本要求高于 1.77 的 Rust。
 native-windows-gui = { version = "=1.0.13", default-features = false, features = ["file-dialog", "notice", "progress-bar", "textbox"] }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",

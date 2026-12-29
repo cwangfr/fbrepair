@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
 # 所有构建和测试都在 fbrepair-dev 容器内进行,宿主机只需要 Docker。
 #
-#   scripts/dev.sh test             原生 Linux 测试(纯逻辑)
-#   scripts/dev.sh test-win [过滤]   i686 Windows 测试,用 Wine 运行
-#   scripts/dev.sh build            release 版 exe(不含 test-hooks)
-#   scripts/dev.sh run 命令...       在容器内执行任意命令
+#   scripts/dev.sh test [参数...]             原生 Linux 测试(纯逻辑)
+#   scripts/dev.sh test-win [过滤 [参数...]]  i686 Windows 测试,用 Wine 运行
+#   scripts/dev.sh build [参数...]            release 版 exe(不含 test-hooks)
+#   scripts/dev.sh run 命令...                在容器内执行任意命令
+#
+# test 的参数原样接在 cargo test 之后:可以是 cargo 的选项、测试名子串,-- 之后的传给测试程序。
+# build 的参数原样接在 cargo build --release 之后(如 --bin fbrepair-cli)。构建前先删除以前的 exe,
+# 所以构建失败时没有 exe,只构建其中一个时也只有这一个。
 #
 # test-win 的过滤:
 #   - 存在 tests/<过滤>.rs 时,只运行这一个集成测试文件(如 engine_load);
 #   - 否则作为测试名子串,在全部测试中匹配(如 gate_、db_key_)。
 # 过滤之后的参数原样传给测试程序(如 --ignored、--nocapture)。
+# 一个测试也没有实际运行时算失败(被忽略的不算运行),以免写错过滤却当成通过。
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-image=fbrepair-dev
+# 标签取自 Dockerfile 的内容:没有改动就直接用现有镜像,不联网。
+image=fbrepair-dev:$(sha256sum "$root/docker/Dockerfile" | cut -c1-12)
 win=i686-pc-windows-gnu
 cmd=${1:-}
 [ $# -gt 0 ] && shift
@@ -35,6 +41,7 @@ case $cmd in
     fi
     ;;
   build)
+    rm -f "$root/target/$win/release/"*.exe
     run=(cargo build --locked --release --target "$win" "$@")
     ;;
   run)
@@ -46,11 +53,11 @@ case $cmd in
     ;;
 esac
 
-docker build -q -t "$image" "$root/docker" >/dev/null
+docker image inspect "$image" >/dev/null 2>&1 || docker build -q -t "$image" "$root/docker" >/dev/null
 
 # 缓存放在 .cache/ 和 target/ 下,由当前用户创建,容器内以同一用户写入。
 mkdir -p "$root/.cache/cargo" "$root/.cache/home"
-exec docker run --rm --init \
+docker=(docker run --rm --init \
   --user "$(id -u):$(id -g)" \
   -v "$root:/work" -w /work \
   -e USER=dev \
@@ -59,4 +66,15 @@ exec docker run --rm --init \
   -e WINEPREFIX=/work/.cache/wine \
   -e WINEDEBUG=-all \
   -e 'WINEDLLOVERRIDES=mscoree,mshtml=' \
-  "$image" "${run[@]}"
+  "$image" "${run[@]}")
+
+[ "$cmd" = test-win ] || exec "${docker[@]}"
+
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+"${docker[@]}" | tee "$log"
+# 每个测试程序输出一行 "test result: ok. 4 passed; 0 failed; 5 ignored; ..."。
+if ! grep -Eq '^test result: .* [1-9][0-9]* passed;' "$log"; then
+  echo "没有运行任何测试,请检查过滤条件" >&2
+  exit 1
+fi

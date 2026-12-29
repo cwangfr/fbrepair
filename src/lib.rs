@@ -1,3 +1,7 @@
+// 测试用的注入点绝不能进入交付的 exe。
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("test-hooks 只能用于调试构建");
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(windows)]
