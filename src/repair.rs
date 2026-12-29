@@ -539,8 +539,10 @@ struct Snapshot {
     info: Option<Json>,
     /// 表 → 行数,读不出来时为 None。
     rows: BTreeMap<String, Option<i64>>,
-    /// 只用于原库。表 → 直接从文件中数出的有效记录数,没有时不在其中。正常的库中不会多于 `rows`。
+    /// 只用于原库。表 → 直接从文件中数出的有效记录数,没有时不在其中。正常的库中与 `rows` 相同。
     live: BTreeMap<String, i64>,
+    /// 其中没有指针页指向、引擎一定找不到的。
+    unlinked: BTreeMap<String, i64>,
     /// 种类 → 清单,读不出来时为 None。
     objects: BTreeMap<&'static str, Option<BTreeSet<String>>>,
 }
@@ -549,7 +551,9 @@ impl Snapshot {
     /// 表中有这么多条记录还在文件中,引擎却找不到。
     fn hidden(&self, table: &str) -> i64 {
         let seen = self.rows.get(table).copied().flatten();
-        self.live.get(table).zip(seen).map_or(0, |(live, seen)| (live - seen).max(0))
+        let Some(seen) = seen else { return 0 };
+        let get = |counts: &BTreeMap<String, i64>| counts.get(table).copied().unwrap_or(0);
+        (get(&self.live) - seen).max(get(&self.unlinked))
     }
 
     /// 至少应当有的记录数。引擎读不出来时为 None。
@@ -787,6 +791,7 @@ impl Ctx<'_> {
         self.step("正在读取表和记录数…");
         let mut base = self.snapshot(&work)?;
         base.live = by_table(&base, &census.live);
+        base.unlinked = by_table(&base, &census.unlinked);
         if base.info.as_ref().is_some_and(|i| i["shadow"] == true) {
             return Err(SHADOW.into());
         }
@@ -901,6 +906,7 @@ impl Ctx<'_> {
         if hidden > 0 {
             notes.push("有些记录还在文件中,但因损坏已经找不到,数目见下面各表。存放在同一位置的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
+        notes.extend(unchecked(&census));
         notes.extend(unfinished(errors, &base, &census));
         if best.mended {
             notes.push("数据库经过修补,损坏位置附近的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
@@ -981,10 +987,14 @@ impl Ctx<'_> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if let Err(e) = indexed {
-            self.note(&format!("列出数据页失败: {e}"));
-            self.disk_full(&work)?;
-            return Ok(None);
+        match indexed {
+            Ok(true) => {}
+            Ok(false) => self.note("内存不足,没有读出各事务的状态:引擎找不到的记录全部算作丢失"),
+            Err(e) => {
+                self.note(&format!("列出数据页失败: {e}"));
+                self.disk_full(&work)?;
+                return Ok(None);
+            }
         }
         self.online(header, &work)?;
         let owner = owner(base).unwrap_or("SYSDBA").to_owned();
@@ -1038,7 +1048,7 @@ impl Ctx<'_> {
         let rows = tables.into_iter().zip(counts.iter().map(Json::as_i64)).collect();
         let lists = self.items(&["objects", path], KINDS.len())?;
         let objects = KINDS.into_iter().zip(lists.into_iter().map(|l| serde_json::from_value(l).ok())).collect();
-        Ok(Snapshot { info: Some(info), rows, live: BTreeMap::new(), objects })
+        Ok(Snapshot { info: Some(info), rows, objects, ..Default::default() })
     }
 
     /// 执行逐项报告结果的操作。在某一项上崩溃或停住时,跳过它继续。读不出来的项为 null。
@@ -1272,6 +1282,12 @@ fn by_table(base: &Snapshot, counts: &BTreeMap<u16, u64>) -> BTreeMap<String, i6
     named.collect()
 }
 
+/// 没能直接从文件中清点记录时,丢失的记录可能没有列出来,必须说明。
+fn unchecked(census: &Census) -> Option<String> {
+    let why = census.failed?;
+    Some(format!("没能直接从文件中核对记录数({why})。如果有记录因损坏找不到,下面的数目不会包括它们。"))
+}
+
 /// 没有提交的记录不算丢失。但记录提交状态的地方本身有损坏时,这个判断不一定对,要说明有多少。
 fn unfinished(errors: Option<ErrCounts>, base: &Snapshot, census: &Census) -> Option<String> {
     if errors.is_some_and(|e| e.tip == 0 && e.record == 0) {
@@ -1433,6 +1449,23 @@ mod tests {
             assert!(text(errors).unwrap().contains(":B 7 条。"));
         }
         assert_eq!(unfinished(None, &base, &Census::default()), None);
+    }
+
+    #[test]
+    fn a_missing_check_is_reported() {
+        assert_eq!(unchecked(&Census::default()), None);
+        let text = unchecked(&Census { failed: Some("内存不足"), ..Default::default() }).unwrap();
+        assert!(text.contains("没能直接从文件中核对记录数(内存不足)"), "{text}");
+    }
+
+    #[test]
+    fn hidden_rows_are_the_larger_of_both_counts() {
+        let hidden = |seen, live, unlinked| {
+            let of = |n| [("T".to_owned(), n)].into();
+            Snapshot { rows: [("T".to_owned(), seen)].into(), live: of(live), unlinked: of(unlinked), ..Default::default() }.hidden("T")
+        };
+        assert_eq!([hidden(Some(100), 143, 0), hidden(Some(100), 100, 43), hidden(Some(100), 120, 43)], [43; 3]);
+        assert_eq!([hidden(Some(100), 90, 0), hidden(None, 143, 43)], [0; 2]);
     }
 
     #[test]

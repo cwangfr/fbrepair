@@ -72,6 +72,81 @@ fn put(path: &Path, raw: &Raw, page: u32, content: &[u8]) {
 const FILL: &str = "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 20000) DO BEGIN \
                     INSERT INTO T VALUES (:I, LPAD('', 40, 'abcdefg')); I = I + 1; END END";
 
+/// 引擎的缓存改小:没有提交的内容有许多会先写进文件,与大量写入时相同。
+fn small_cache(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes[68..72].copy_from_slice(&60u32.to_le_bytes());
+    fs::write(path, bytes).unwrap();
+}
+
+/// 引擎找不到一页已提交的记录,同时另一个程序修改或删除这张表,还没有提交就中断。
+fn masked(kind: &str, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let text = path.to_str().unwrap();
+    let rows = if kind == "masked_part" { "20000" } else { "5000" };
+    let db = create(&engine().1, text, "SYSDBA", 4096, 3).unwrap();
+    for sql in ["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "CREATE TABLE K (ID INTEGER)", &FILL.replace("20000", rows)] {
+        db.exec(sql).unwrap();
+    }
+    db.close().unwrap();
+    fs::copy(&path, dir.join("good.fdb")).unwrap();
+    let later = kind == "masked_later";
+    if !later {
+        println!("HIDDEN {}", hide_data_page(&path, "T"));
+    }
+    let db = open(text);
+    let tx = db.begin().unwrap();
+    let change = match kind {
+        "masked_part" => "UPDATE T SET S = 'changed' WHERE ID < 5000",
+        "masked_all" | "masked_later" => "UPDATE T SET S = 'changed'",
+        _ => "DELETE FROM T",
+    };
+    tx.query(change, &[]).unwrap();
+    // 另一个事务提交时,前面的修改也写进文件。
+    db.exec("INSERT INTO K VALUES (1)").unwrap();
+    let cut = dir.join("CUT.FDB");
+    fs::copy(&path, &cut).unwrap();
+    std::mem::forget(tx);
+    std::mem::forget(db);
+    if later {
+        println!("HIDDEN {}", hide_data_page(&cut, "T"));
+    }
+}
+
+/// 大量写入时中断,写了一半的页留在文件中,没有指针页指向它们。之后继续使用,清理也去不掉。
+fn killed_insert(dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let db = create(&engine().1, path.to_str().unwrap(), "SYSDBA", 4096, 3).unwrap();
+    db.exec("CREATE TABLE T (ID INTEGER, S VARCHAR(80))").unwrap();
+    db.exec("CREATE TABLE K (ID INTEGER)").unwrap();
+    db.close().unwrap();
+    small_cache(&path);
+    let db = open(path.to_str().unwrap());
+    let tx = db.begin().unwrap();
+    tx.query(FILL, &[]).unwrap();
+    let cut = dir.join("CUT.FDB");
+    fs::copy(&path, &cut).unwrap();
+    std::mem::forget(tx);
+    std::mem::forget(db);
+
+    let text = cut.to_str().unwrap();
+    for _ in 0..3 {
+        let db = open(text);
+        for i in 0..50 {
+            db.exec(&format!("INSERT INTO K VALUES ({i})")).unwrap();
+        }
+        db.close().unwrap();
+        sweep(&engine().1, text).unwrap();
+    }
+    fs::copy(&cut, dir.join("good.fdb")).unwrap();
+    let raw = Raw::read(&cut);
+    let linked: Vec<u32> = raw.pointer_pages(128).iter().flat_map(|&p| (0..usize::from(raw.word(p, 24))).map(move |i| (p, i)))
+        .map(|(p, i)| u32::from_le_bytes(raw.page(p)[32 + 4 * i..][..4].try_into().unwrap())).collect();
+    let left: usize = raw.data_pages(128).into_iter().filter(|p| !linked.contains(p)).map(|p| raw.records_on(p, 128).len()).sum();
+    println!("没有指针页指向的记录: {left}");
+    assert!(left > 0);
+}
+
 /// 没有损坏、但经历过各种删改的数据库。文件中留有许多不再有效的内容,不能误报为丢失。
 fn used(kind: &str, dir: &Path) {
     let path = dir.join("DATA.FDB");
@@ -152,6 +227,8 @@ fn make(kind: &str, dir: &Path) {
         return used(kind, dir);
     }
     match kind {
+        "masked_part" | "masked_all" | "masked_delete" | "masked_later" => return masked(kind, dir),
+        "killed_insert" => return killed_insert(dir),
         "rich1" => return fixture::rich(1, dir),
         "rich3" => return fixture::rich(3, dir),
         _ => {}
@@ -478,6 +555,44 @@ fn rows_hidden_by_an_old_header_are_reported() {
     let lost = run.lost.unwrap();
     assert!(lost > 100 && run.text.contains(&format!("至少少 {lost} 条")), "{lost}\n{}", run.text);
     assert!(!run.text.contains("没有发现读不出来"), "{}", run.text);
+}
+
+/// 没有提交的修改和删除不能掩盖引擎找不到的记录。
+fn masked_rows_are_reported(kind: &str, all: usize) {
+    let run = case(kind, "Partial", &[&format!("表 T:文件中至少有 {all} 条记录"), "记录数一致的表:1 个"]);
+    println!("{kind}: {}", run.hidden);
+    assert!(run.hidden > 0 && run.text.contains(&format!("其中 {} 条因损坏找不到", run.hidden)), "{}", run.text);
+    assert_eq!(run.lost, Some(run.hidden), "{}", run.text);
+    // 逐表抢救用同样的方法判断,得到同样的数目。
+    assert!(run.log.contains(&format!("hidden: {},", run.hidden)), "{}", run.log);
+}
+
+#[test]
+fn unfinished_update_does_not_mask_hidden_rows() {
+    masked_rows_are_reported("masked_part", 20000);
+}
+
+#[test]
+fn unfinished_update_of_all_does_not_mask_hidden_rows() {
+    masked_rows_are_reported("masked_all", 5000);
+}
+
+/// 找不到的页上,最新的版本也没有提交。
+#[test]
+fn hidden_rows_with_unfinished_changes_are_reported() {
+    masked_rows_are_reported("masked_later", 5000);
+}
+
+#[test]
+fn unfinished_delete_does_not_mask_hidden_rows() {
+    masked_rows_are_reported("masked_delete", 5000);
+}
+
+/// 中断的大量写入留下的记录从来没有提交过,无论过了多久都不能说成丢失。
+#[test]
+fn rows_of_a_killed_insert_are_not_reported() {
+    let run = case("killed_insert", "Partial", &["记录数一致的表:2 个"]);
+    assert!(!run.text.contains("找不到"), "{}", run.text);
 }
 
 /// 文件中留有的旧内容不是丢失的数据。

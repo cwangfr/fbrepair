@@ -14,7 +14,9 @@ pub(crate) const RECORD_HEADER_LEN: usize = 13;
 ///
 /// deleted(1)不在其中:删除它的事务可能没有提交(程序崩溃、断电),那么这一行仍然有效。
 /// 真正删除了的,引擎按 DB_KEY 查询时会说没有这一行。
-const NOT_PRIMARY: u16 = 2 | 4 | 16;
+const NOT_PRIMARY: u16 = OLD_VERSION | 4 | 16;
+/// chain:一条记录的旧版本。
+const OLD_VERSION: u16 = 2;
 /// DB_KEY 用 40 位保存“记录号 + 1”。
 const MAX_RECORD_NO: u64 = (1 << 40) - 2;
 
@@ -36,14 +38,24 @@ pub fn db_key(relation_id: u16, record_no: u64) -> [u8; 8] {
 pub(crate) fn each_page(
     f: &mut (impl Read + Seek),
     page_size: u16,
+    each: impl FnMut(u32, &[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
+    each_page_from(f, page_size, 0, each)
+}
+
+/// 同 [`each_page`],从第 `first` 页开始。
+pub(crate) fn each_page_from(
+    f: &mut (impl Read + Seek),
+    page_size: u16,
+    first: u32,
     mut each: impl FnMut(u32, &[u8]) -> io::Result<bool>,
 ) -> io::Result<()> {
     if !valid_page_size(page_size) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
     }
-    f.seek(SeekFrom::Start(0))?;
+    f.seek(SeekFrom::Start(u64::from(first) * u64::from(page_size)))?;
     let mut page = vec![0u8; page_size as usize];
-    for number in 0u32.. {
+    for number in first.. {
         match f.read_exact(&mut page) {
             Ok(()) if each(number, &page)? => {}
             Ok(()) => break,
@@ -212,6 +224,18 @@ pub(crate) fn primary_rows(page: &[u8], relation_id: u16, mut each: impl FnMut(u
             each(record_no, offset);
         }
     }
+}
+
+/// 某表的一条记录的旧版本:第 `line` 行在页中的位置(记录头一定在页内)。那里不是旧版本时返回 None。
+/// `page` 必须是一整页。
+pub(crate) fn old_version(page: &[u8], relation: u16, line: u16) -> Option<usize> {
+    let word = |at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
+    let rows = u64::from(word(22)).min(max_records_per_page(page.len() as u16));
+    if page[0] != PAGE_TYPE_DATA || word(20) != relation || u64::from(line) >= rows {
+        return None;
+    }
+    let offset = usize::from(word(DIR_START + 4 * usize::from(line)));
+    (offset != 0 && offset + RECORD_HEADER_LEN <= page.len() && word(offset + 10) & NOT_PRIMARY == OLD_VERSION).then_some(offset)
 }
 
 #[cfg(test)]

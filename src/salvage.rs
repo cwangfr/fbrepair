@@ -18,7 +18,7 @@ use serde_json::{json, Value as Json};
 use windows_sys::Win32::Globalization::GetACP;
 
 use crate::{
-    census::{Fate, Released, View},
+    census::{Fate, Older, Released, View},
     fb::{
         consts::*,
         db::{attach, copy_blob, AttachOpts, Column, CopyError, Db, Statement, Transaction, Value},
@@ -846,20 +846,26 @@ const ENTRY: usize = 11;
 
 /// 扫描一次文件,把数据页的清单和各事务的状态存下来。之后每次续跑都读它,不再扫描。
 /// 必须在引擎第一次打开 `work` 之前进行。
-pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: &Path) -> io::Result<()> {
-    let view = View::read(work, page_size)?;
+///
+/// 返回 false 表示内存不足,没有存各事务的状态:引擎找不到的记录会全部算作丢失。
+pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: &Path) -> io::Result<bool> {
+    let view = match View::read(work, page_size) {
+        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => None,
+        view => Some(view?),
+    };
     let mut released = Released::read(work, page_size)?;
     let pages = data_pages(work, page_size, |page| released.see(page))?;
     released.finish();
     let mut out = BufWriter::new(File::create(index)?);
-    view.write_to(&mut out)?;
+    view.as_ref().unwrap_or(&View::blind(page_size)).write_to(&mut out)?;
     for p in pages {
         out.write_all(&p.relation.to_le_bytes())?;
         out.write_all(&p.sequence.to_le_bytes())?;
         out.write_all(&p.page.to_le_bytes())?;
         out.write_all(&[released.contains(p.relation, p.page).into()])?;
     }
-    out.into_inner().map_err(|e| e.into_error())?.sync_all()
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    Ok(view.is_some())
 }
 
 fn page_size(file: &mut File) -> io::Result<u16> {
@@ -944,6 +950,7 @@ impl Records<'_> {
     fn next(&mut self) -> io::Result<Option<Vec<(u64, bool)>>> {
         let page_size = self.index.page_size;
         let mut found: Vec<(u64, bool)> = Vec::new();
+        let mut olds = Vec::new();
         let mut sequence = None;
         loop {
             let entry = match self.ahead.take() {
@@ -970,10 +977,15 @@ impl Records<'_> {
             let after = self.after;
             self.index.view.records_on(&page, at.relation, released, |record, fate| {
                 if after.map_or(true, |a| record > a) {
-                    found.push((record, fate == Fate::Live));
+                    if let Fate::Older(page, line) = fate {
+                        olds.push(Older { page, line, relation: at.relation, from: found.len() as u32 });
+                    }
+                    found.push((record, fate.is_live()));
                 }
             });
         }
+        let Index { view, work, .. } = &mut *self.index;
+        view.resolve(work, &mut olds, |old, fate| found[old.from as usize].1 = fate.is_live())?;
         // 同一条记录在几页上都有时,有一处有效就算有效。
         found.sort_unstable_by_key(|&(record, live)| (record, !live));
         found.dedup_by_key(|r| r.0);
@@ -1110,6 +1122,9 @@ impl Seen {
     }
 }
 
+/// 放弃一张表之后,仍然在它那里崩溃时,最多再试这么多次。
+const TRIES_AFTER_ABANDON: u32 = 2;
+
 /// 根据崩溃的位置决定下一次怎么做。
 #[derive(Default)]
 struct Retry {
@@ -1119,6 +1134,8 @@ struct Retry {
     crashes: u32,
     stalls: u32,
     idle: u32,
+    /// 放弃这张表之后又崩溃的次数。
+    abandoned: u32,
 }
 
 impl Retry {
@@ -1131,9 +1148,10 @@ impl Retry {
         if self.table != Some(table) {
             *self = Retry { plan: std::mem::take(&mut self.plan), table: Some(table), ..Default::default() };
         }
-        // 放弃这张表时不再读它,仍然崩溃就没有别的办法了。
+        // 放弃这张表时不再读它,仍然崩溃多半与它无关:再试几次,不要因此丢掉其他表。
         if self.plan.bad.as_ref().is_some_and(|b| b.table == table && b.how == How::Abandon) {
-            return false;
+            self.abandoned += 1;
+            return self.abandoned <= TRIES_AFTER_ABANDON;
         }
         self.idle = 0;
         self.crashes += 1;
@@ -1316,9 +1334,12 @@ mod tests {
         }
         r.failed(false, &seen(&[table(0), json!({ "trying": [0, 5000] })]));
         assert_eq!(how(&r), How::Abandon);
-        // 放弃之后仍然崩溃,不再重试;换了一张表则重新开始。
+        // 放弃之后仍然崩溃,可能与这张表无关:再试两次。换了一张表则重新开始。
+        for crash in [vec![table(0)], vec![table(0), json!({ "trying": [0, null] })]] {
+            assert!(r.failed(false, &seen(&crash)));
+            assert_eq!(how(&r), How::Abandon);
+        }
         assert!(!r.failed(false, &seen(&[table(0)])));
-        assert!(!r.failed(false, &seen(&[table(0), json!({ "trying": [0, null] })])));
         assert!(r.failed(false, &seen(&[table(1)])));
         // 批量时也有上限。
         let mut r = Retry::default();
