@@ -140,6 +140,25 @@ fn directory(kind: &str, dir: &Path) {
     println!("REPEATED {repeated}");
 }
 
+/// `data_and_损坏`:表 T 的指针页中登记项损坏,同一张表又有一个数据页清零。
+fn entries_and_data(how: &str, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let db = create(&engine().1, path.to_str().unwrap(), "SYSDBA", 4096, 3).unwrap();
+    for sql in ["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "CREATE TABLE K (ID INTEGER)", &FILL.replace("20000", "900")] {
+        db.exec(sql).unwrap();
+    }
+    db.close().unwrap();
+    fs::copy(&path, dir.join("good.fdb")).unwrap();
+    let raw = Raw::read(&path);
+    damage_directory(&path, 128, 128, how);
+    // 项数少了的时候,清零的一页就在少了的几项中,不是最后一项。
+    let count = raw.word(raw.pointer_pages(128)[0], 24);
+    let sequence = if how == "count" { u64::from(count) - 3 } else { 3 };
+    let page = raw.data_pages(128).into_iter().find(|&p| raw.sequence(p) == sequence).unwrap();
+    println!("HIDDEN {}", raw.records_on(page, 128).len());
+    put(&path, &raw, page, &vec![0; raw.page_size]);
+}
+
 /// 大量写入时中断,写了一半的页留在文件中,没有指针页指向它们。之后继续使用,清理也去不掉。
 ///
 /// `killed_pointer`:之后这张表的指针页又损坏了。那些页中还有 BLOB,清理之后引擎不再看它们的事务有没有提交。
@@ -267,6 +286,7 @@ fn make(kind: &str, dir: &Path) {
         "masked_part" | "masked_all" | "masked_delete" | "masked_later" => return masked(kind, dir),
         "killed_insert" | "killed_pointer" => return killed_insert(kind, dir),
         _ if kind.starts_with("dir_") => return directory(kind, dir),
+        _ if kind.starts_with("data_and_") => return entries_and_data(&kind[9..], dir),
         _ if kind.starts_with("state_") => return states(kind, dir),
         "rich1" => return fixture::rich(1, dir),
         "rich3" => return fixture::rich(3, dir),
@@ -666,7 +686,7 @@ fn rows_with_unfinished_changes_keep_their_committed_content() {
 /// 文件头是较早时的内容:引擎认为较新的记录都没有提交,还会把用过的编号再用一次。改正之后,已提交的全部读得出来。
 #[test]
 fn rows_hidden_by_an_old_header_are_found_again() {
-    let run = case("old_header", "Partial", &["文件头是较早时的内容", "记录数一致的表:6 个"]);
+    let run = case("old_header", "Partial", &["文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动", "记录数一致的表:6 个"]);
     assert_eq!((run.lost, run.extra), (Some(0), 0), "{}", run.text);
 }
 
@@ -1033,4 +1053,25 @@ fn rows_on_a_lost_data_page_are_not_called_recovered() {
     let run = case("pointer_and_data", "Partial", &["其中的记录无法计数"]);
     assert!(run.lost.unwrap() > 0 && run.extra <= 1, "{}", run.text);
     assert!(!run.text.contains("已找回") && run.line("ORDERS").contains("引擎读不出来,文件中至少有"), "{}", run.text);
+}
+
+/// 指针页还在,只有登记项损坏,同一张表的一个数据页也损坏了:那一项清空了,补不回来。
+#[test]
+fn cleared_entries_are_not_called_recovered() {
+    for how in ["empty", "twice", "count"] {
+        let run = case(&format!("data_and_{how}"), "Partial", &["其中的记录无法计数", "有些位置找不到数据页", "无法区分:T 1 处。"]);
+        assert_eq!(run.lost, Some(run.hidden), "{how}\n{}", run.text);
+        assert!(run.hidden > 0 && run.line("T").contains(REBUILT) && !run.text.contains(FOUND), "{how}\n{}", run.text);
+    }
+}
+
+/// `RDB$PAGES` 中一个事务页的序号错了,引擎已经不需要那一页。它后面的编号不可信,文件头不能照着改,
+/// 否则引擎再也打不开副本。
+#[test]
+fn numbers_behind_a_gap_do_not_change_the_header() {
+    for kind in ["state_seq101_4096_insert", "state_seq3_4096_insert"] {
+        let run = case(kind, "Partial", &[]);
+        assert_eq!((run.lost, run.extra), (Some(0), 0), "{kind}\n{}", run.text);
+        assert!(!run.text.contains("文件头"), "{kind}\n{}", run.text);
+    }
 }

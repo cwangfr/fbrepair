@@ -84,10 +84,40 @@ pub fn use_numbers(db: &Db, until: u32) {
     }
 }
 
+/// `RDB$PAGES` 中记着第 `page` 页的序号的字节在文件中的位置。
+fn sequence_of(raw: &Raw, page: u32) -> usize {
+    for data in raw.data_pages(0) {
+        for record in raw.records_on(data, 0) {
+            let range = raw.record_data(data, record);
+            // 解压:各字节的内容和它在文件中的位置。4 字节空值标志、页号、表号、序号、页类型。
+            let (mut at, end, mut row) = (range.start, range.end, Vec::new());
+            while at < end {
+                let bytes = &raw.page(data)[at..end];
+                let n = bytes[0] as i8;
+                let here = |i: usize| data as usize * raw.page_size + at + i;
+                if n > 0 {
+                    row.extend((1..=n as usize).map(|i| (bytes[i], here(i))));
+                    at += n as usize + 1;
+                } else if n < 0 {
+                    row.extend((0..n.unsigned_abs()).map(|_| (bytes[1], here(1))));
+                    at += 2;
+                } else {
+                    break;
+                }
+            }
+            let field = |i: usize| row.get(i..i + 4).map(|b| u32::from_le_bytes([b[0].0, b[1].0, b[2].0, b[3].0]));
+            if field(4) == Some(page) {
+                return row[12].1;
+            }
+        }
+    }
+    panic!("RDB$PAGES 中没有第 {page} 页");
+}
+
 /// `state_哪里_页大小_中断的操作[_pointer]`:T 有 900 条、B 有 501 条已提交的记录,其中三分之一在每个事务页中。
 ///
 /// 哪里:`zero0` 到 `zero2` 是第几个事务页清零,`old0` 到 `old2` 是换成较早的内容,`head1` 是文件头中最后的编号比中断的事务小一,`head80` 是小了 80,
-/// `none` 是没有这一类损坏。中断的操作与损坏的事务页在一处;`pointer` 表示 T 的指针页又清零了。
+/// `none` 是没有这一类损坏,`seq101` 是没有中断过,而 `RDB$PAGES` 中第二个事务页的序号由 1 变成了 101。中断的操作与损坏的事务页在一处;`pointer` 表示 T 的指针页又清零了。
 pub fn states(kind: &str, dir: &Path) {
     let parts: Vec<&str> = kind.split('_').collect();
     let (what, page_size, change) = (parts[1], parts[2].parse::<u16>().unwrap(), parts[3]);
@@ -153,7 +183,7 @@ pub fn states(kind: &str, dir: &Path) {
         db.close().unwrap();
     }
     // 引擎不再需要中间的事务页。否则它清零之后什么也读不出来,与 `zero2` 一样。
-    if what == "zero1" {
+    if what == "zero1" || how == "seq" {
         sweep(&engine().1, path.to_str().unwrap()).unwrap();
     }
     fs::copy(&path, dir.join("good.fdb")).unwrap();
@@ -167,6 +197,11 @@ pub fn states(kind: &str, dir: &Path) {
         "zero" | "old" => {
             let content = if how == "zero" { vec![0; raw.page_size] } else { Raw::read(&old).page(tips[n as usize]).to_vec() };
             bytes[tips[n as usize] as usize * raw.page_size..][..raw.page_size].copy_from_slice(&content);
+        }
+        "seq" => {
+            let at = sequence_of(&raw, tips[1]);
+            assert_eq!(bytes[at], 1);
+            bytes[at] = n as u8;
         }
         "head" => {
             let last = if what == "head1" { killed - 1 } else { numbers[2] - n };

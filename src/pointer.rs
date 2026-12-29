@@ -62,7 +62,8 @@ pub struct Rebuilt {
     pub slots: u32,
     /// 有记录丢在那里、却没有补上的位置:分不清哪一页正确,或者那一页中有不知道有没有提交的记录。
     pub left: u32,
-    /// 重建的指针页中,找不到数据页的位置。删除记录、中断的写入也会留下空位置,所以不一定是损坏。
+    /// 重建的指针页中找不到数据页的位置,以及其他指针页中清空了、又没有补上的项。
+    /// 删除记录、中断的写入也会留下空位置,所以不一定是损坏。
     pub gaps: u32,
 }
 
@@ -489,9 +490,9 @@ fn write_table(
 ) -> io::Result<Rebuilt> {
     let per_page = slots_per_page(directory.page_size);
     let mut done = Rebuilt { relation, ..Rebuilt::default() };
-    // 有数据页、却没有补上的位置。
+    // 有数据页、却没有补上的位置,以及其中有记录丢在那里的。
     let mut skipped: BTreeSet<u32> = directory.rivals_of(relation).map(|s| s.sequence).collect();
-    done.left = skipped.len() as u32;
+    let mut left = skipped.clone();
     let places = directory.tables.get(&relation).map_or(&[][..], |p| p);
     let wrong = directory.wrong.partition_point(|w| w.slot.relation < relation);
     let mut wrong = directory.wrong[wrong..].iter().take_while(|w| w.slot.relation == relation).peekable();
@@ -510,7 +511,9 @@ fn write_table(
             let slot = m.at.sequence - first;
             if !directory.wanted(m) {
                 skipped.insert(m.at.sequence);
-                done.left += u32::from(m.need > Need::Perhaps);
+                if m.need > Need::Perhaps {
+                    left.insert(m.at.sequence);
+                }
             } else if !only_wrong || changes.contains_key(&slot) {
                 changes.insert(slot, (m.at.page, m.flags));
                 *oldest = m.undone.min(*oldest);
@@ -554,11 +557,18 @@ fn write_table(
             put(&mut page, NEXT, &next.to_le_bytes());
             page[FLAGS] = page[FLAGS] & !LAST | if next == 0 { LAST } else { 0 };
         }
+        if !new {
+            // 不管那里现在有什么页,原来登记的可能是损坏了的另一页。
+            let entry = |page: &[u8], slot: u32| long(page, START + 4 * slot as usize);
+            let cleared = (0..per_page).filter(|&slot| entry(&before, slot) != 0 && entry(&page, slot) == 0);
+            done.gaps += cleared.filter(|slot| !left.contains(&(first + slot))).count() as u32;
+        }
         if new || page != before {
             f.seek(SeekFrom::Start(u64::from(place.page) * page.len() as u64))?;
             f.write_all(&page)?;
         }
     }
+    done.left = left.len() as u32;
     Ok(done)
 }
 
@@ -1015,12 +1025,42 @@ mod tests {
         assert_eq!(gaps(&f), PER - 2);
         f.page(12).fill(0);
         f.page(8).fill(0);
-        assert_eq!(gaps(&f), PER - 2);
+        // 第二个指针页还在,其中清空了一项。
+        assert_eq!(gaps(&f), PER - 2 + 1);
         f.data_at(15, 128, 2 * PER + 4, ROW);
-        assert_eq!(gaps(&f), PER - 2 + 3);
+        assert_eq!(gaps(&f), PER - 2 + 1 + 3);
         // 那里有数据页、但没有补上,不算。
         f.data_at(16, 128, 2 * PER + 2, &[(21, 0)]);
-        assert_eq!(gaps(&f), PER - 2 + 2);
+        assert_eq!(gaps(&f), PER - 2 + 1 + 2);
+    }
+
+    /// 指针页还在,其中的项清空了又没有补上。
+    #[test]
+    fn cleared_entries_are_counted() {
+        let done = |f: &Fake| rebuild(&mut Cursor::new(f.0.clone()), &f.census()).unwrap().0[0].clone();
+        let is = |slots, left, gaps| Rebuilt { relation: 128, pages: 0, slots, left, gaps };
+        // 补上了的不算,本来就空着的也不算。
+        let mut f = three();
+        put(f.page(6), START, &[0; 4]);
+        assert_eq!(done(&f), is(1, 0, 0));
+        // 另一项的数据页清零了,或者指向同一张表的另一页。
+        f.page(11).fill(0);
+        assert_eq!(done(&f), is(2, 0, 1));
+        put(f.page(6), START + 4, &12u32.to_le_bytes());
+        assert_eq!(done(&f), is(2, 0, 1));
+        // 那里有数据页、但没有补上,另外计数。
+        f.data_at(15, 128, 1, &[(5, 0), (21, 0)]);
+        assert_eq!(done(&f), is(2, 1, 0));
+        // 那里的一页没有提交过的记录:不知道原来登记的是不是它。
+        f.data_at(15, 128, 1, &[(11, 0)]);
+        assert_eq!(done(&f), is(2, 0, 1));
+        // 项数变小了,少了的几项中有一页读不出来。
+        let mut f = three();
+        f.data_at(15, 128, 2, ROW);
+        put(f.page(6), START + 8, &15u32.to_le_bytes());
+        put(f.page(6), COUNT, &1u16.to_le_bytes());
+        f.page(11).fill(0);
+        assert_eq!(done(&f), is(1, 0, 1));
     }
 
     /// BLOB 的位置给了别的页:补不回去,但要说明。那里的页有这个 BLOB 时,没有登记的一页只是中断的写入留下的。

@@ -659,11 +659,12 @@ impl Candidate {
             && !base.blobs_lost.contains(table)
             && self.salvaged(table).is_some_and(|t| t.unreadable + t.hidden + t.rejected + t.incomplete == 0)
             && self.snap.distinct(table).is_some_and(|m| m >= expected);
+        // 指针页损坏时,旁边的数据页常常也损坏了,而且看不出来。清空了的项也可能是这样。
+        let uncertain = rebuilt.pages + rebuilt.gaps > 0;
         match () {
-            // 指针页损坏时,旁边的数据页常常也损坏了,而且看不出来。
-            _ if !whole && rebuilt.pages > 0 => "。目录损坏,已重建,但有内容没有找回;如果还有数据页损坏,其中的记录无法计数",
+            _ if !whole && uncertain => "。目录损坏,已重建,但有内容没有找回;如果还有数据页损坏,其中的记录无法计数",
             _ if !whole => "。目录损坏,已重建,但有内容没有找回",
-            _ if rebuilt.pages > 0 => "。目录损坏,已重建,文件中还能找到的记录都已救回;如果还有数据页损坏,其中的记录无法计数",
+            _ if uncertain => "。目录损坏,已重建,文件中还能找到的记录都已救回;如果还有数据页损坏,其中的记录无法计数",
             _ => FOUND,
         }
     }
@@ -1479,7 +1480,7 @@ fn unchecked(census: &Census) -> Option<String> {
 fn states_note(census: &Census, base: &Snapshot) -> Option<String> {
     let mut parts = Vec::new();
     if census.newest > 0 {
-        parts.push("数据库的文件头是较早时的内容,已在副本中改正");
+        parts.push("数据库的文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动");
     }
     if census.states_damaged {
         parts.push("数据库中记录每次保存有没有完成的地方有损坏");
@@ -1695,6 +1696,7 @@ mod tests {
         };
         assert_eq!(sentence(|_, _| ()), FOUND);
         assert!(sentence(|c, _| c.directories.rebuilt.get_mut("T").unwrap().pages = 1).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
+        assert!(sentence(|c, _| c.directories.rebuilt.get_mut("T").unwrap().gaps = 1).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
         let losses: [fn(&mut Candidate, &mut Snapshot); 6] = [
             |c, _| c.directories.rebuilt.get_mut("T").unwrap().left = 1,
             |c, _| c.salvage.as_mut().unwrap().tables[0].incomplete = 1,
@@ -1725,7 +1727,7 @@ mod tests {
         let text = report(Status::Partial, &unreadable, None, &candidate(0, None), &[]);
         assert!(text.contains("可能有丢失;另有 17 条") && !text.contains("至少少"), "{text}");
         let census = Census { unknown: [(128, 17)].into(), states_damaged: true, newest: 9, ..Default::default() };
-        assert!(states_note(&census, &base).unwrap().contains("文件头") && states_note(&Census::default(), &base).is_none());
+        assert!(states_note(&census, &base).unwrap().contains("文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动") && states_note(&Census::default(), &base).is_none());
         // 引擎不知道的表。
         let base = Snapshot { info: Some(json!({ "tables": ["A"], "ids": [129] })), ..Default::default() };
         assert!(states_note(&census, &base).unwrap().contains("另有 17 条记录所属的表找不到了"));
