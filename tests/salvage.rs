@@ -600,7 +600,7 @@ fn random_crashes_never_repeat_or_hide_rows() {
     assert!(bulk > 0 && one_by_one > 0, "{bulk} {one_by_one}");
 }
 
-/// 删除了的表留下的页写进日志。它们大多仍被同样已释放的指针页指着,不能确定,所以不算已释放。
+/// 删除了的表留下的页写进日志。它们的指针页也已释放,`RDB$PAGES` 中不再有,所以都算已释放。
 #[test]
 fn pages_of_dropped_tables_are_logged() {
     let run = salvage("dropped", &[]);

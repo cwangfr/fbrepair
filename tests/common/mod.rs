@@ -8,7 +8,7 @@ use std::{env, fs, path::PathBuf, process, sync::OnceLock};
 
 use fbrepair::{
     fb::{
-        db::{attach, AttachOpts, Db},
+        db::{attach, AttachOpts, Db, ErrCounts},
         Fb,
     },
     runtime::{cleanup_stale, Runtime},
@@ -59,4 +59,11 @@ pub const SYSDBA: AttachOpts = AttachOpts { user: "SYSDBA", verify: None, no_gc:
 
 pub fn open(path: &str) -> Db<'static> {
     attach(&engine().1, path, &SYSDBA).unwrap()
+}
+
+/// 引擎的完整校验(校验每条记录和每个 BLOB),不改动文件。
+pub fn validate(path: &str) -> ErrCounts {
+    // isc_dpb_verify 的 pages、records、no_update。
+    let full = AttachOpts { verify: Some(1 | 2 | 16), ..SYSDBA };
+    attach(&engine().1, path, &full).unwrap().err_counts().unwrap()
 }

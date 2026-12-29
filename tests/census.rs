@@ -4,7 +4,7 @@
 mod common;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Cursor,
     path::Path,
@@ -14,10 +14,16 @@ use std::{
     time::Duration,
 };
 
-use common::{engine, open, Dir};
+use common::{
+    corrupt::{damage_directory, Raw},
+    engine,
+    fixture::{directories, tables, RowHash, Table},
+    open, validate, Dir, SYSDBA,
+};
 use fbrepair::{
     census::census,
-    fb::db::{create, sweep, Db, Transaction, Value},
+    fb::db::{attach, create, sweep, AttachOpts, Db, ErrCounts, Transaction, Value},
+    pointer::rebuild,
 };
 
 /// 可以重复的伪随机数(xorshift)。
@@ -86,6 +92,11 @@ fn check(path: &Path, page_size: u16, label: &str) {
     println!("{label}: {} 字节", bytes.len());
     let census = census(&mut Cursor::new(&bytes), page_size).unwrap();
     assert_eq!(census.failed, None, "{label}");
+    // 目录没有损坏时,一个字节也不能改。
+    let mut copy = Cursor::new(bytes.clone());
+    let (rebuilt, skipped) = rebuild(&mut copy, &census).unwrap();
+    assert_eq!(rebuilt, [], "{label}: {census:?}");
+    assert!(copy.into_inner() == bytes && census.repeated.is_empty() && census.blobs_lost.is_empty(), "{label}: {census:?}");
     let db = open(path.to_str().unwrap());
     let tables = db.query("SELECT TRIM(RDB$RELATION_NAME), RDB$RELATION_ID FROM RDB$RELATIONS WHERE RDB$SYSTEM_FLAG = 0", &[]).unwrap();
     // 已删除的表不看:删除时中断,它的页可能还没有释放,也没有指针页指向它们。
@@ -95,12 +106,139 @@ fn check(path: &Path, page_size: u16, label: &str) {
         let name = String::from_utf8(name.clone()).unwrap();
         let Value::Int(n) = db.query(&format!("SELECT COUNT(*) FROM {name}"), &[]).unwrap()[0][0] else { panic!() };
         let get = |counts: &BTreeMap<u16, u64>| counts.get(&(*id as u16)).copied().unwrap_or(0);
+        assert!(skipped.iter().all(|s| i64::from(s.relation) != *id), "{label}: {skipped:?}");
         seen.insert(name, (*id, n as u64, get(&census.live), get(&census.unlinked), get(&census.broken)));
     }
     db.close().unwrap();
     println!("{label}: {seen:?}");
     let same = seen.values().all(|&(_, engine, file, unlinked, broken)| engine == file && unlinked == 0 && broken == 0);
     assert!(same, "{label}: (表号, 引擎, 文件, 没有指针, 没有旧版本) = {seen:?}\n{census:?}");
+}
+
+/// 各表的全部记录,包括 BLOB 的内容。
+fn content(db: &Db, tables: &[Table]) -> Vec<Vec<RowHash>> {
+    let read = |t: &Table| {
+        let mut rows: Vec<_> = t.read(db).unwrap().into_iter().map(|r| r.1).collect();
+        rows.sort();
+        rows
+    };
+    tables.iter().map(read).collect()
+}
+
+/// 与逐表抢救时一样,不做垃圾回收。
+fn open_as_salvage(path: &str) -> Db<'static> {
+    attach(&engine().1, path, &AttachOpts { no_gc: true, ..SYSDBA }).unwrap()
+}
+
+/// 逐种损坏目录,重建之后引擎完整校验没有一处错误,内容与原来相同。
+fn every_damage(page_size: u16) {
+    let dir = Dir::new(&format!("directories-{page_size}"));
+    let (path, damaged) = (dir.0.join("DATA.FDB"), dir.0.join("DAMAGED.FDB"));
+    directories(&path, page_size);
+    let text = damaged.to_str().unwrap();
+    let db = open(path.to_str().unwrap());
+    let list = tables(&db);
+    let good = content(&db, &list);
+    db.close().unwrap();
+    assert_eq!(validate(path.to_str().unwrap()).total(), 0);
+    let all = ["empty", "foreign", "twice", "swapped", "blob", "count", "zeroed0", "zeroed1", "zeroed2", "data1", "tip2", "pointer0"];
+    for how in all {
+        fs::copy(&path, &damaged).unwrap();
+        let table = if how == "blob" { 130 } else { 128 };
+        let (hidden, repeated) = damage_directory(&damaged, table, 129, how);
+        let mut file = fs::File::options().read(true).write(true).open(&damaged).unwrap();
+        let census = census(&mut file, page_size).unwrap();
+        let (rebuilt, skipped) = rebuild(&mut file, &census).unwrap();
+        drop(file);
+        println!("{page_size} {how}: 找不到 {hidden} 重复 {repeated} {rebuilt:?}");
+        assert!(rebuilt.len() == 1 && rebuilt[0].relation == table && skipped.is_empty(), "{how}: {rebuilt:?} {skipped:?}");
+        assert_eq!(census.repeated.values().sum::<u64>(), repeated as u64, "{how}");
+        assert_eq!(validate(text).total(), 0, "{how}");
+        let db = open_as_salvage(text);
+        assert!(content(&db, &list) == good, "{how}: 内容不同");
+        db.close().unwrap();
+    }
+}
+
+/// 随机损坏各表的目录,重建之后引擎读出的内容与没有损坏时相同,校验的错误也不比原来多。
+fn damage_and_rebuild(path: &Path, page_size: u16, r: &mut Random, label: &str) {
+    let raw = Raw::read(path);
+    let (whole, broken) = (path.with_extension("WHOLE"), path.with_extension("BROKEN"));
+    fs::copy(path, &whole).unwrap();
+    let (whole, broken) = (whole.to_str().unwrap(), broken.to_str().unwrap());
+    let before = validate(whole);
+    let db = open(whole);
+    let list = tables(&db);
+    let good = content(&db, &list);
+    db.close().unwrap();
+
+    let mut bytes = raw.bytes.clone();
+    let mut done = Vec::new();
+    for t in &list {
+        let pages = raw.pointer_pages(t.id);
+        let page = pages[r.below(pages.len() as u64) as usize] as usize * raw.page_size;
+        let count = u64::from(u16::from_le_bytes([bytes[page + 24], bytes[page + 25]]));
+        let how = if count == 0 { 0 } else { r.below(6) };
+        let first = raw.sequence((page / raw.page_size) as u32) * ((u64::from(page_size) - 32) * 8 / 34);
+        let mut slot = |r: &mut Random, value: u32| {
+            let i = r.below(count.max(1));
+            // 碰巧把中断的写入留下的页登记在它自称的位置:与正确的登记没有区别,看不出是损坏。
+            if value != 0 && raw.word(value, 20) == t.id && raw.sequence(value) == first + i {
+                return;
+            }
+            let at = page + 32 + 4 * i as usize;
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        match how {
+            0 => bytes[page..page + raw.page_size].fill(0),
+            1 => bytes[page..page + raw.page_size].copy_from_slice(raw.page(1)),
+            2 => (0..3).for_each(|_| slot(r, 0)),
+            // 自己的或别的表的数据页。
+            3 | 4 => {
+                let any = raw.of_type(5);
+                (0..3).for_each(|_| { let page = any[r.below(any.len() as u64) as usize]; slot(r, page) });
+            }
+            _ => bytes[page + 24..page + 26].copy_from_slice(&(r.below(count) as u16).to_le_bytes()),
+        }
+        done.push((t.name.clone(), how));
+    }
+    let census = census(&mut Cursor::new(&bytes), page_size).unwrap();
+    let mut file = Cursor::new(bytes);
+    let (rebuilt, skipped) = rebuild(&mut file, &census).unwrap();
+    let rebuilt_file = Raw { bytes: file.into_inner(), page_size: raw.page_size };
+    fs::write(broken, &rebuilt_file.bytes).unwrap();
+    println!("{label}: {done:?} {rebuilt:?} {skipped:?}");
+    // 删除时中断的表不在清单中,它的页留着,但不知道目录在哪里。
+    assert!(skipped.iter().all(|s| list.iter().all(|t| t.id != s.relation)), "{label}: {done:?} {skipped:?} {census:?}");
+    let after = validate(broken);
+    let db = open_as_salvage(broken);
+    assert!(content(&db, &list) == good, "{label}: 内容不同 {done:?} {rebuilt:?} {census:?}");
+    db.close().unwrap();
+    // 每一项登记的都是这张表的这一页。没有有效内容的页可以不登记,校验时每页最多算一处错误。
+    let entry = |p: u32, i: u16| u32::from_le_bytes(rebuilt_file.page(p)[32 + 4 * usize::from(i)..][..4].try_into().unwrap());
+    let per_page = (u64::from(page_size) - 32) * 8 / 34;
+    // 中断的插入还会留下已经分配、一个字也没有写的页。引擎校验原来的文件时不一定都报告。
+    let mut unlisted = rebuilt_file.of_type(0).len() as u32;
+    for t in &list {
+        let mut listed = BTreeSet::new();
+        for p in rebuilt_file.pointer_pages(t.id) {
+            for (i, page) in (0..rebuilt_file.word(p, 24)).map(|i| (i, entry(p, i))).filter(|e| e.1 != 0) {
+                let expected = (5, t.id, rebuilt_file.sequence(p) * per_page + u64::from(i));
+                let found = (rebuilt_file.page(page)[0], rebuilt_file.word(page, 20), rebuilt_file.sequence(page));
+                assert_eq!(found, expected, "{label}: {done:?}");
+                listed.insert(page);
+            }
+        }
+        unlisted += rebuilt_file.data_pages(t.id).iter().filter(|p| !listed.contains(p)).count() as u32;
+    }
+    println!("{label}: 没有登记的 {unlisted} 页 {before:?} {after:?}");
+    assert!(after.page + after.data <= before.page + before.data + unlisted, "{label}: {done:?}");
+    // 已删除的记录所在的页没有登记时,它们的旧版本没有主人,每张表算一处错误。
+    assert!(after.record <= before.record + list.len() as u32, "{label}: {done:?}");
+    let others = |c: ErrCounts| c.blob + c.index + c.pointer + c.tip;
+    assert!(others(after) <= others(before), "{label}: {done:?}");
+    fs::remove_file(whole).unwrap();
+    fs::remove_file(broken).unwrap();
 }
 
 /// 每一轮:随机改动,在事务没有结束时复制文件(与突然断电相同),下一轮从这个副本继续。
@@ -128,6 +266,9 @@ fn history(page_size: u16, seed: u64, rounds: u32) {
         drop(tx);
         db.close().unwrap();
         fs::remove_file(&now).unwrap();
+        // 单独的随机数:不影响后面各轮。
+        let mut other = Random(seed << 32 | u64::from(round) + 1);
+        damage_and_rebuild(&next, page_size, &mut other, &format!("{page_size} 种子 {seed} 第 {round} 轮"));
         check(&next, page_size, &format!("{page_size} 种子 {seed} 第 {round} 轮"));
     }
 }
@@ -141,6 +282,7 @@ fn child_process() {
     let n = |i: usize| job[i].parse::<u64>().unwrap();
     match job[0] {
         "history" => (n(2)..n(3)).for_each(|seed| history(n(1) as u16, seed, 12)),
+        "damage" => every_damage(n(1) as u16),
         "new" => new_db(Path::new(job[1]), 4096),
         "check" => {
             check(Path::new(job[1]), 4096, job[2]);
@@ -190,6 +332,21 @@ fn history_4096() {
 fn history_8192() {
     let _alone = alone();
     run("history|8192|11|15");
+}
+
+#[test]
+fn history_16384() {
+    let _alone = alone();
+    run("history|16384|21|23");
+}
+
+/// 每张表有三个指针页,损坏其中一处。
+#[test]
+fn every_damage_is_repaired() {
+    let _alone = alone();
+    for page_size in [4096, 8192, 16384] {
+        run(&format!("damage|{page_size}"));
+    }
 }
 
 /// 时间长得多的版本。

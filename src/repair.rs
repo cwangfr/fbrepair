@@ -4,7 +4,7 @@
 //! 原库自始至终不写入:引擎只接触工作目录中的副本。引擎的每一步都在单独的子进程中运行,崩溃或停住时换下一种方法。
 
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering as CmpOrdering, Reverse},
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -50,6 +50,7 @@ use crate::{
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
+    pointer::rebuild,
     runtime::{cleanup_stale, wide, Runtime},
     salvage::{salvage, write_index, Salvage, REJECTED},
 };
@@ -533,7 +534,7 @@ pub fn stamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Snapshot {
     /// 系统表读不出来时为 None。
     info: Option<Json>,
@@ -541,8 +542,14 @@ struct Snapshot {
     rows: BTreeMap<String, Option<i64>>,
     /// 只用于原库。表 → 直接从文件中数出的有效记录数,没有时不在其中。正常的库中与 `rows` 相同。
     live: BTreeMap<String, i64>,
-    /// 其中没有指针页指向、引擎一定找不到的。
+    /// 其中没有登记在表的目录中、引擎一定找不到的。
     unlinked: BTreeMap<String, i64>,
+    /// `rows` 中重复读出的,或者从别的表读出的。没有时不在其中。
+    repeated: BTreeMap<String, i64>,
+    /// 只用于原库。目录(指针页)损坏的表。
+    damaged: BTreeSet<String>,
+    /// 只用于原库。有 BLOB 再也读不到的表。
+    blobs_lost: BTreeSet<String>,
     /// 种类 → 清单,读不出来时为 None。
     objects: BTreeMap<&'static str, Option<BTreeSet<String>>>,
 }
@@ -553,12 +560,21 @@ impl Snapshot {
         let seen = self.rows.get(table).copied().flatten();
         let Some(seen) = seen else { return 0 };
         let get = |counts: &BTreeMap<String, i64>| counts.get(table).copied().unwrap_or(0);
-        (get(&self.live) - seen).max(get(&self.unlinked))
+        (get(&self.live) - (seen - self.repeated(table))).max(get(&self.unlinked))
+    }
+
+    fn repeated(&self, table: &str) -> i64 {
+        self.repeated.get(table).copied().unwrap_or(0)
+    }
+
+    /// 表中不重复的记录数。读不出来时为 None。
+    fn distinct(&self, table: &str) -> Option<i64> {
+        self.rows.get(table).copied().flatten().map(|n| n - self.repeated(table))
     }
 
     /// 至少应当有的记录数。引擎读不出来时为 None。
     fn expected(&self, table: &str) -> Option<i64> {
-        self.rows.get(table).copied().flatten().map(|n| n + self.hidden(table))
+        self.distinct(table).map(|n| n + self.hidden(table))
     }
 }
 
@@ -570,6 +586,15 @@ struct Candidate {
     mended: bool,
     /// 由逐表抢救得到。
     salvage: Option<Salvage>,
+    directories: Directories,
+}
+
+/// 逐表抢救之前改正目录(指针页)的结果。
+#[derive(Default)]
+struct Directories {
+    rebuilt: BTreeSet<String>,
+    /// 无法改正的表,以及原因。
+    skipped: BTreeMap<String, String>,
 }
 
 /// 新库与原库相比缺少的内容。
@@ -584,20 +609,71 @@ impl Candidate {
         self.snap.rows.values().flatten().sum()
     }
 
+    /// 不重复的记录数。各级别之间只能比较这个数。
+    fn distinct(&self) -> i64 {
+        self.total() - self.snap.repeated.values().sum::<i64>()
+    }
+
     /// 逐表抢救的结果是否应当代替前两级的 `other`。相同时用前面的。
-    fn rescues_more_than(&self, other: &Candidate) -> bool {
+    fn rescues_more_than(&self, other: &Candidate, base: &Snapshot) -> bool {
+        let rebuilt = !self.directories.rebuilt.is_empty();
         // 内容不全的记录不算救回:前两级保留数组,逐表抢救不能。
-        let incomplete = self.salvage.as_ref().map_or(0, Salvage::incomplete) as i64;
-        self.total() - incomplete > other.total()
+        // 目录损坏时,前两级会不声不响地把找不到的 BLOB 变成空的,这时留空的 BLOB 不算逐表抢救的缺点。
+        let incomplete = self.salvage.as_ref().map_or(0, |s| if rebuilt { s.array_rows() } else { s.incomplete() }) as i64;
+        let better = rebuilt || !other.snap.repeated.is_empty();
+        let objects = |c: &Candidate| c.missing(base).objects.len();
+        match (self.distinct() - incomplete).cmp(&other.distinct()) {
+            CmpOrdering::Greater => true,
+            CmpOrdering::Equal => better && objects(self) <= objects(other),
+            CmpOrdering::Less => false,
+        }
     }
 
     /// 有表的记录数少于原库,或者原库的记录数读不出来、无法确认。
     fn lacks_rows(&self, base: &Snapshot) -> bool {
         base.info.is_none()
-            || base.rows.keys().any(|t| match (base.expected(t), self.snap.rows.get(t)) {
-                (Some(n), Some(Some(m))) => *m < n,
+            || base.rows.keys().any(|t| match (base.expected(t), self.snap.distinct(t)) {
+                (Some(n), Some(m)) => m < n,
                 _ => true,
             })
+    }
+
+    /// 一张表的目录已经重建,其中的记录全部找回。
+    fn found_all(&self, base: &Snapshot, table: &str) -> bool {
+        let expected = base.expected(table).or(base.live.get(table).copied());
+        let salvaged = self.salvage.as_ref().and_then(|s| s.tables.iter().find(|t| t.table == table));
+        self.directories.rebuilt.contains(table)
+            && salvaged.is_some_and(|t| t.unreadable + t.hidden + t.rejected == 0)
+            && self.snap.distinct(table).is_some_and(|m| m >= expected.unwrap_or(0))
+    }
+
+    /// 目录损坏造成的、不体现在记录数上的问题。
+    fn directory_notes(&self, base: &Snapshot) -> Vec<String> {
+        let mut notes = Vec::new();
+        let left: Vec<_> = base.damaged.iter().filter(|t| !self.directories.rebuilt.contains(*t)).map(|t| {
+            self.directories.skipped.get(t).map_or(t.clone(), |why| format!("{t}({why})"))
+        }).collect();
+        if !left.is_empty() {
+            notes.push(format!(
+                "以下表的目录损坏,没有重建,其中的记录、长文本和图片可能有丢失,不一定都体现在记录数上:{}。",
+                left.join("、")
+            ));
+        }
+        if !base.blobs_lost.is_empty() {
+            let tables: Vec<_> = base.blobs_lost.iter().map(String::as_str).collect();
+            notes.push(format!(
+                "以下表有长文本、图片等内容无法找回,修复后是空的或者不正确,不体现在记录数上:{}。",
+                tables.join("、")
+            ));
+        }
+        let repeated: Vec<_> = self.snap.repeated.iter().map(|(t, n)| format!("{t} 约 {n} 条")).collect();
+        if !repeated.is_empty() {
+            notes.push(format!(
+                "修复后的数据库中有重复的记录,或者混进了别的表的记录,请技术人员核对后删除:{}。",
+                repeated.join("、")
+            ));
+        }
+        notes
     }
 
     fn missing(&self, base: &Snapshot) -> Missing {
@@ -612,10 +688,10 @@ impl Candidate {
         missing
     }
 
-    /// 每个表的行数都不少于原库,其他内容也一样不缺。
+    /// 每个表的行数都不少于原库,没有重复,其他内容也一样不缺。
     fn complete(&self, base: &Snapshot) -> bool {
         let missing = self.missing(base);
-        !self.lacks_rows(base) && missing.objects.is_empty() && missing.unknown.is_empty()
+        !self.lacks_rows(base) && self.snap.repeated.is_empty() && missing.objects.is_empty() && missing.unknown.is_empty()
     }
 }
 
@@ -792,6 +868,9 @@ impl Ctx<'_> {
         let mut base = self.snapshot(&work)?;
         base.live = by_table(&base, &census.live);
         base.unlinked = by_table(&base, &census.unlinked);
+        base.repeated = by_table(&base, &census.repeated);
+        base.damaged = census.directory.damaged().iter().filter_map(|&id| table_name(&base, id)).collect();
+        base.blobs_lost = census.blobs_lost.iter().filter_map(|&id| table_name(&base, id)).collect();
         if base.info.as_ref().is_some_and(|i| i["shadow"] == true) {
             return Err(SHADOW.into());
         }
@@ -813,7 +892,7 @@ impl Ctx<'_> {
         let mut best = None;
         if !skip {
             self.step("正在尝试直接备份并恢复…");
-            best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", &base)?;
+            best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", header.page_size, &base)?;
             let _ = fs::remove_file(dir.join("level1.fbk"));
         }
 
@@ -833,15 +912,17 @@ impl Ctx<'_> {
             }
             self.step("正在备份并恢复修补后的数据库…");
             let (fbk, fdb) = (file("level2.fbk")?, file("level2.fdb")?);
-            let mut second = self.level(&work, &fbk, &fdb, "ignore", &base)?;
+            let mut second = self.level(&work, &fbk, &fdb, "ignore", header.page_size, &base)?;
             if second.is_none() {
                 self.step("备份仍然失败,正在清理(sweep)后重试…");
                 self.call(&["sweep", &work])?.ok();
-                second = self.level(&work, &fbk, &fdb, "ignore", &base)?;
+                second = self.level(&work, &fbk, &fdb, "ignore", header.page_size, &base)?;
             }
             best = match (best, second) {
                 (Some(a), Some(b)) => {
-                    let score = |c: &Candidate| (c.total(), Reverse(c.missing(&base).objects.len()));
+                    let score = |c: &Candidate| {
+                        (c.distinct(), Reverse(c.missing(&base).objects.len()), Reverse(c.total() - c.distinct()))
+                    };
                     Some(if score(&b) > score(&a) { b } else { a })
                 }
                 (a, b) => a.or(b),
@@ -849,13 +930,14 @@ impl Ctx<'_> {
         }
 
         let mut failed_salvage = None;
-        if best.as_ref().map_or(true, |c: &Candidate| c.lacks_rows(&base)) {
+        // 目录损坏时,前两级即使一条记录也不少,也可能悄悄丢了 BLOB。
+        if best.as_ref().map_or(true, |c: &Candidate| c.lacks_rows(&base) || !base.damaged.is_empty()) {
             keep_only(dir, best.as_ref());
-            match (self.third_level(original, size, header, dir, &base), &best) {
+            match (self.third_level(original, size, header, dir, &base, &census), &best) {
                 (Ok(Some(third)), None) => best = Some(third),
                 (Ok(Some(third)), Some(b)) => {
-                    self.note(&format!("逐表抢救得到 {} 条,前面的方法得到 {} 条", third.total(), b.total()));
-                    if third.rescues_more_than(b) {
+                    self.note(&format!("逐表抢救得到 {} 条,前面的方法得到 {} 条", third.distinct(), b.distinct()));
+                    if third.rescues_more_than(b, &base) {
                         best = Some(third);
                     }
                 }
@@ -884,7 +966,8 @@ impl Ctx<'_> {
         // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
         let direct = !best.mended && best.salvage.is_none();
         let hidden: i64 = base.rows.keys().map(|t| base.hidden(t)).sum();
-        let whole = hidden == 0 && best.complete(&base) && best.failed_indexes.is_empty() && clean && direct && !system;
+        let whole = hidden == 0 && base.damaged.is_empty() && base.blobs_lost.is_empty() && best.complete(&base)
+            && best.failed_indexes.is_empty() && clean && direct && !system;
         let status = match errors {
             Some(e) if whole && e.total() == 0 => Status::Healthy,
             Some(e) if whole && e.index_only() => Status::Fixed,
@@ -903,9 +986,10 @@ impl Ctx<'_> {
         if system {
             notes.push("数据库的内部目录(系统索引)损坏,恢复时可能漏掉部分定义,软件可能因此出错。".into());
         }
-        if hidden > 0 {
+        if hidden > 0 && base.rows.keys().any(|t| base.hidden(t) > 0 && !best.found_all(&base, t)) {
             notes.push("有些记录还在文件中,但因损坏已经找不到,数目见下面各表。存放在同一位置的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
+        notes.extend(best.directory_notes(&base));
         notes.extend(unchecked(&census));
         notes.extend(unfinished(errors, &base, &census));
         if best.mended {
@@ -947,9 +1031,31 @@ impl Ctx<'_> {
     }
 
     /// 备份 `work`,恢复成 `fdb`,让它联机并统计行数。得不到可用的新库时返回 None。
-    fn level(&mut self, work: &str, fbk: &str, fdb: &str, mode: &str, base: &Snapshot) -> Result<Option<Candidate>, String> {
+    fn level(
+        &mut self,
+        work: &str,
+        fbk: &str,
+        fdb: &str,
+        mode: &str,
+        page_size: u16,
+        base: &Snapshot,
+    ) -> Result<Option<Candidate>, String> {
         let _ = fs::remove_file(fbk);
         let _ = fs::remove_file(fdb);
+        let mended = mode == "ignore";
+        let mut repeated = base.repeated.clone();
+        // 修补会去掉一部分重复的登记,所以重新看一遍。看不成时按没有去掉算。
+        if mended && !repeated.is_empty() {
+            let copy = File::open(work).map_err(|e| format!("读取副本失败:{e}"))?;
+            let again = census(&mut Cancellable(copy, self.cancel), page_size);
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            self.note(&format!("修补后再次清点: {again:?}"));
+            if let Some(c) = again.ok().filter(|c| c.failed.is_none()) {
+                repeated = by_table(base, &c.repeated);
+            }
+        }
         if self.call(&["backup", work, fbk, mode])?.is_err() {
             self.disk_full(fbk)?;
             return Ok(None);
@@ -965,7 +1071,11 @@ impl Ctx<'_> {
                 return Ok(None);
             }
         }
-        self.accept(fdb, base, mode == "ignore", None)
+        let mut accepted = self.accept(fdb, base, mended, None)?;
+        if let Some(c) = &mut accepted {
+            c.snap.repeated = repeated;
+        }
+        Ok(accepted)
     }
 
     /// 重新制作副本,逐表抢救。得不到可用的新库时返回 None。
@@ -976,11 +1086,27 @@ impl Ctx<'_> {
         header: &Header,
         dir: &Path,
         base: &Snapshot,
+        census: &Census,
     ) -> Result<Option<Candidate>, String> {
         let file = |name: &str| dir.join(name).to_str().map(str::to_owned).ok_or("路径中有无法识别的字符".to_owned());
         let (work, new) = (file("work.fdb")?, file("level3.fdb")?);
         self.copy(original, size, &work)?;
-        // 同样必须在引擎第一次打开副本之前。
+        // 都必须在引擎第一次打开副本之前。副本与清点时的内容完全相同。
+        let started = Instant::now();
+        let directories = File::options().read(true).write(true).open(&work).and_then(|mut f| rebuild(&mut f, census));
+        let (rebuilt, skipped) = match directories {
+            Ok(done) => done,
+            Err(e) => {
+                self.note(&format!("改正目录失败: {e}"));
+                self.disk_full(&work)?;
+                return Ok(None);
+            }
+        };
+        self.note(&format!("改正目录用了 {:?}: {rebuilt:?} {skipped:?}", started.elapsed()));
+        let directories = Directories {
+            rebuilt: rebuilt.iter().filter_map(|t| table_name(base, t.relation)).collect(),
+            skipped: skipped.into_iter().filter_map(|t| Some((table_name(base, t.relation)?, t.reason))).collect(),
+        };
         let mut copy = Cancellable(File::open(&work).map_err(|e| format!("读取副本失败:{e}"))?, self.cancel);
         let indexed = write_index(&mut copy, header.page_size, &dir.join("level3.idx"));
         drop(copy);
@@ -999,7 +1125,10 @@ impl Ctx<'_> {
         self.online(header, &work)?;
         let owner = owner(base).unwrap_or("SYSDBA").to_owned();
         match salvage(self, dir, &work, &new, &owner)? {
-            Some(salvage) => self.accept(&new, base, false, Some(salvage)),
+            Some(salvage) => {
+                let accepted = self.accept(&new, base, false, Some(salvage))?;
+                Ok(accepted.map(|c| Candidate { directories, ..c }))
+            }
             None => Ok(None),
         }
     }
@@ -1025,7 +1154,7 @@ impl Ctx<'_> {
         if snap.info.is_none() {
             return Ok(None);
         }
-        Ok(Some(Candidate { path: fdb.into(), snap, failed_indexes, mended, salvage }))
+        Ok(Some(Candidate { path: fdb.into(), snap, failed_indexes, mended, salvage, directories: Directories::default() }))
     }
 
     /// 某一步失败后调用:如果是因为磁盘写满,就不必再试别的方法。
@@ -1272,14 +1401,16 @@ fn enough_space(dir: &Path, need: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// 把按表号的数目换成按表名的。
+/// 把按表号的数目换成按表名的。不在表清单中的去掉。
 fn by_table(base: &Snapshot, counts: &BTreeMap<u16, u64>) -> BTreeMap<String, i64> {
-    let list = |key: &str| base.info.as_ref().and_then(|i| i[key].as_array()).cloned().unwrap_or_default();
-    let named = list("tables").into_iter().zip(list("ids")).filter_map(|(name, id)| {
-        let id = u16::try_from(id.as_i64()?).ok()?;
-        Some((name.as_str()?.to_owned(), *counts.get(&id)? as i64))
-    });
-    named.collect()
+    counts.iter().filter_map(|(&id, &n)| Some((table_name(base, id)?, n as i64))).collect()
+}
+
+/// 编号为 `id` 的用户表的名字。
+fn table_name(base: &Snapshot, id: u16) -> Option<String> {
+    let info = base.info.as_ref()?;
+    let at = info["ids"].as_array()?.iter().position(|i| *i == id)?;
+    info["tables"][at].as_str().map(str::to_owned)
 }
 
 /// 没能直接从文件中清点记录时,丢失的记录可能没有列出来,必须说明。
@@ -1342,19 +1473,33 @@ fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Can
     }
     let mut same = 0;
     for (table, n) in &base.rows {
-        let hidden = base.hidden(table);
+        let (hidden, repeated) = (base.hidden(table), base.repeated(table));
         let unread = best.salvage.as_ref().is_some_and(|s| s.tables.iter().any(|t| t.table == *table && t.hidden > 0));
-        match (n, best.snap.rows.get(table).copied().flatten()) {
-            (Some(n), Some(m)) if hidden > 0 => {
-                let expected = n + hidden;
-                out += &format!("表 {table}:文件中至少有 {expected} 条记录,其中 {hidden} 条因损坏找不到;修复后 {m} 条");
-                out += &if m < expected { format!(",至少少 {} 条\n", expected - m) } else { "\n".into() };
+        let found = if best.found_all(base, table) { "。目录损坏,已重建,记录已找回" } else { "" };
+        // 重复的在上面说明中单独列出,这里不算。
+        match (n, best.snap.distinct(table)) {
+            (Some(n), Some(m)) if hidden > 0 || repeated > 0 => {
+                out += &format!("表 {table}:引擎读出 {n} 条");
+                if repeated > 0 {
+                    out += &format!("(其中 {repeated} 条是重复的或者别的表的)");
+                }
+                if hidden > 0 {
+                    out += &format!(",另有至少 {hidden} 条在文件中却找不到");
+                }
+                out += &format!(";修复后 {m} 条");
+                let expected = n - repeated + hidden;
+                out += &if m < expected { format!(",至少少 {} 条\n", expected - m) } else { format!("{found}\n") };
             }
             // 具体的数目已在上面的说明中。
             (Some(n), Some(m)) if m >= *n && unread => out += &format!("表 {table}:原有至少 {n} 条,修复后 {m} 条,仍有丢失\n"),
+            (Some(n), Some(m)) if m >= *n && !found.is_empty() => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条{found}\n"),
             (Some(n), Some(m)) if m >= *n => same += 1,
             (Some(n), Some(m)) => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条,少 {} 条\n", n - m),
             (Some(n), None) => out += &format!("表 {table}:原有 {n} 条,修复后读不出来\n"),
+            (None, Some(m)) if !found.is_empty() => {
+                let live = base.live.get(table).copied().unwrap_or(0);
+                out += &format!("表 {table}:引擎读不出来,文件中至少有 {live} 条记录;修复后 {m} 条{found}\n");
+            }
             (None, Some(m)) => match base.live.get(table) {
                 Some(live) => out += &format!("表 {table}:原有至少 {live} 条,修复后 {m} 条,可能有丢失\n"),
                 None => out += &format!("表 {table}:原有条数无法统计,修复后 {m} 条,可能有丢失\n"),
@@ -1409,7 +1554,8 @@ mod tests {
 
     fn candidate(rows: i64, salvage: Option<Salvage>) -> Candidate {
         let snap = Snapshot { info: Some(Json::Null), rows: [("T".to_owned(), Some(rows))].into(), ..Default::default() };
-        Candidate { path: PathBuf::new(), snap, failed_indexes: Vec::new(), mended: salvage.is_none(), salvage }
+        let directories = Directories::default();
+        Candidate { path: PathBuf::new(), snap, failed_indexes: Vec::new(), mended: salvage.is_none(), salvage, directories }
     }
 
     #[test]
@@ -1419,11 +1565,55 @@ mod tests {
             let table = crate::salvage::TableSalvage { incomplete, ..Default::default() };
             candidate(rows, Some(Salvage { tables: vec![table], ..Default::default() }))
         };
-        assert!(salvaged(101, 0).rescues_more_than(&mended));
-        assert!(!salvaged(100, 0).rescues_more_than(&mended));
+        assert!(salvaged(101, 0).rescues_more_than(&mended, &Snapshot::default()));
+        assert!(!salvaged(100, 0).rescues_more_than(&mended, &Snapshot::default()));
         // 多救回一条,却有许多条的数组或 BLOB 留空。
-        assert!(!salvaged(101, 50).rescues_more_than(&mended));
-        assert!(salvaged(151, 50).rescues_more_than(&mended));
+        assert!(!salvaged(101, 50).rescues_more_than(&mended, &Snapshot::default()));
+        assert!(salvaged(151, 50).rescues_more_than(&mended, &Snapshot::default()));
+    }
+
+    /// 一张表 T 的目录损坏:引擎读出 `seen` 条,其中 `repeated` 条是重复的,文件中有 `live` 条。
+    fn damaged(seen: i64, repeated: i64, live: i64) -> Snapshot {
+        let of = |n| if n > 0 { [("T".to_owned(), n)].into() } else { BTreeMap::new() };
+        Snapshot { live: of(live), repeated: of(repeated), damaged: ["T".to_owned()].into(), ..candidate(seen, None).snap }
+    }
+
+    fn rebuilt(rows: i64) -> Candidate {
+        let table = crate::salvage::TableSalvage { table: "T".into(), ..Default::default() };
+        let mut c = candidate(rows, Some(Salvage { tables: vec![table], ..Default::default() }));
+        c.directories.rebuilt.insert("T".into());
+        c
+    }
+
+    #[test]
+    fn repeated_rows_do_not_count() {
+        let base = damaged(100, 30, 90);
+        assert_eq!((base.hidden("T"), base.expected("T")), (20, Some(90)));
+        // 直接备份得到 100 条,其中 30 条是重复的,不如逐表抢救得到的 90 条。
+        let copied = Candidate { snap: base.clone(), ..candidate(100, None) };
+        assert!(copied.lacks_rows(&base) && !copied.complete(&base));
+        assert!(rebuilt(90).rescues_more_than(&copied, &base) && !rebuilt(69).rescues_more_than(&copied, &base));
+        let text = report(Status::Partial, &base, None, &rebuilt(90), &[]);
+        assert!(text.contains("表 T:引擎读出 100 条(其中 30 条是重复的或者别的表的),另有至少 20 条在文件中却找不到;修复后 90 条。目录损坏,已重建,记录已找回\n"), "{text}");
+        assert!(rebuilt(90).directory_notes(&base).is_empty());
+        let blobs = Snapshot { blobs_lost: ["T".to_owned()].into(), ..base.clone() };
+        assert!(rebuilt(90).directory_notes(&blobs)[0].contains("长文本、图片等内容无法找回"));
+        // 采用了有重复的一份时要说明。
+        let text = report(Status::Partial, &base, None, &copied, &copied.directory_notes(&base));
+        assert!(text.contains("修复后的数据库中有重复的记录") && text.contains("T 约 30 条") && text.contains("没有重建"), "{text}");
+        assert!(text.contains("修复后 70 条,至少少 20 条"), "{text}");
+    }
+
+    /// 记录数相同时,重建过目录的一份更好:前两级可能悄悄丢了 BLOB。除非它缺少别的内容。
+    #[test]
+    fn a_rebuilt_directory_wins_a_tie() {
+        let base = damaged(100, 0, 100);
+        let copied = candidate(100, None);
+        assert!(!copied.lacks_rows(&base) && rebuilt(100).rescues_more_than(&copied, &base));
+        let mut skipped = rebuilt(100);
+        skipped.directories = Directories { skipped: [("T".to_owned(), "原因".to_owned())].into(), ..Default::default() };
+        assert!(!skipped.rescues_more_than(&copied, &base));
+        assert!(skipped.directory_notes(&base)[0].contains("T(原因)"));
     }
 
     #[test]

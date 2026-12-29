@@ -1,7 +1,10 @@
 //! 不经过引擎扫描数据页,找出某表可能存在的记录号。
 //! 文件可能已损坏,页里的每个数都不可信。
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::{
+    io::{self, Read, Seek, SeekFrom},
+    ops::Range,
+};
 
 use crate::header::valid_page_size;
 
@@ -14,9 +17,10 @@ pub(crate) const RECORD_HEADER_LEN: usize = 13;
 ///
 /// deleted(1)不在其中:删除它的事务可能没有提交(程序崩溃、断电),那么这一行仍然有效。
 /// 真正删除了的,引擎按 DB_KEY 查询时会说没有这一行。
-const NOT_PRIMARY: u16 = OLD_VERSION | 4 | 16;
+pub(crate) const NOT_PRIMARY: u16 = OLD_VERSION | 4 | BLOB;
 /// chain:一条记录的旧版本。
 const OLD_VERSION: u16 = 2;
+pub(crate) const BLOB: u16 = 16;
 /// DB_KEY 用 40 位保存“记录号 + 1”。
 const MAX_RECORD_NO: u64 = (1 << 40) - 2;
 
@@ -94,6 +98,14 @@ pub struct PageRef {
     pub page: u32,
 }
 
+/// 数据页页头中的标志:只存放很长的记录的后半部分。引擎按页号直接找到它们,不登记在指针页中,序号总是 0。
+const ONLY_FRAGMENTS: u8 = 1;
+
+/// 同 [`data_page`],但不包括只存放长记录后半部分的页。
+pub(crate) fn listed_page(page: &[u8], number: u32) -> Option<PageRef> {
+    data_page(page, number).filter(|_| page[1] & ONLY_FRAGMENTS == 0)
+}
+
 /// 第 `number` 页如果是数据页,它属于哪张表。
 pub(crate) fn data_page(page: &[u8], number: u32) -> Option<PageRef> {
     let sequence = i32::from_le_bytes([page[16], page[17], page[18], page[19]]);
@@ -135,8 +147,8 @@ const FILES_LEN: usize = 276;
 const FILES_SHADOW: usize = 274;
 const FILES_SHADOW_FIELD: usize = 5;
 /// 记录头标志:内容只是与另一版本的差异;内容分成多段。
-const DELTA: u16 = 32;
-const INCOMPLETE: u16 = 8;
+pub(crate) const DELTA: u16 = 32;
+pub(crate) const INCOMPLETE: u16 = 8;
 
 /// 这一页是否定义了(或刚删除、还能看到)影子文件。不经过引擎:引擎一打开副本就会打开生产环境的影子文件。
 ///
@@ -195,6 +207,24 @@ pub(crate) fn unpack(mut data: &[u8], len: usize) -> Option<Vec<u8>> {
     data.iter().all(|&b| b == 0).then_some(out)
 }
 
+/// 同 [`unpack`],但不知道解压后的长度。压缩的内容不合法时在那里停止。
+pub(crate) fn expand(mut data: &[u8], out: &mut Vec<u8>) {
+    while let [control, rest @ ..] = data {
+        let n = usize::from((*control as i8).unsigned_abs());
+        // 记录很短时引擎用 0 补足长度。
+        if n == 0 || rest.is_empty() || (*control as i8) > 0 && rest.len() < n {
+            return;
+        }
+        if (*control as i8) > 0 {
+            out.extend_from_slice(&rest[..n]);
+            data = &rest[n..];
+        } else {
+            out.resize(out.len() + n, rest[0]);
+            data = &rest[1..];
+        }
+    }
+}
+
 fn scan_page(page: &[u8], relation_id: u16, found: &mut Vec<u64>) {
     primary_rows(page, relation_id, |record, _| found.push(record));
 }
@@ -224,6 +254,29 @@ pub(crate) fn primary_rows(page: &[u8], relation_id: u16, mut each: impl FnMut(u
             each(record_no, offset);
         }
     }
+}
+
+/// 一条记录在它所在的页中是第几行。
+pub(crate) fn line_of(record: u64, page_size: u16) -> u16 {
+    (record % max_records_per_page(page_size)) as u16
+}
+
+/// 数据页的第 `line` 行在页中的范围,包括记录头。没有这一行,或者超出页尾时返回 None。
+pub(crate) fn row(page: &[u8], line: u16) -> Option<Range<usize>> {
+    let word = |at: usize| usize::from(u16::from_le_bytes([page[at], page[at + 1]]));
+    let rows = (word(22) as u64).min(max_records_per_page(page.len() as u16));
+    if page[0] != PAGE_TYPE_DATA || u64::from(line) >= rows {
+        return None;
+    }
+    let entry = DIR_START + 4 * usize::from(line);
+    let (offset, len) = (word(entry), word(entry + 2));
+    (offset != 0 && len >= RECORD_HEADER_LEN && offset + len <= page.len()).then_some(offset..offset + len)
+}
+
+/// 数据页上的各行,包括旧版本、BLOB 等。
+pub(crate) fn rows(page: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
+    let most = max_records_per_page(page.len() as u16) as u16;
+    (0..most).filter_map(|line| row(page, line))
 }
 
 /// 某表的一条记录的旧版本:第 `line` 行在页中的位置(记录头一定在页内)。那里不是旧版本时返回 None。

@@ -6,34 +6,23 @@
 //! 必须在引擎第一次打开文件之前读取:引擎一打开就会改动文件头。
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Read, Seek, SeekFrom, Write},
 };
 
 use crate::{
     header::valid_page_size,
+    pointer::{catalog, Directory, Missing, Names, Need, Slot, Wrong, FIRST_USER_TABLE, PAGE_TYPE_TIP, RDB_PAGES},
     rawpage::{
-        data_page, each_page_from, max_records_per_page, old_version, page_has_shadow, primary_rows, unpack,
-        RECORD_HEADER_LEN,
+        each_page_from, expand, line_of, listed_page, max_records_per_page, old_version, page_has_shadow,
+        primary_rows, row, rows, PageRef, BLOB, DELTA, INCOMPLETE, NOT_PRIMARY, PAGE_TYPE_DATA, RECORD_HEADER_LEN,
     },
 };
 
-const PAGE_TYPE_PIP: u8 = 2;
-const PAGE_TYPE_TIP: u8 = 3;
-const PAGE_TYPE_POINTER: u8 = 4;
-/// 文件头中的位置:`RDB$PAGES` 的第一个指针页、最后一个事务。
-const HDR_PAGES: usize = 20;
+/// 文件头中最后一个事务的位置。
 const HDR_LAST: usize = 36;
-/// 事务页、空闲页清单:页头和一个 4 字节的数之后就是位图。
+/// 事务页:页头和一个 4 字节的数之后就是位图。
 const BITS_START: usize = 20;
-/// 指针页:下一页、项数、表号的位置,以及数据页清单的起点。
-const PTR_NEXT: usize = 20;
-const PTR_COUNT: usize = 24;
-const PTR_RELATION: usize = 26;
-const PTR_START: usize = 32;
-/// `RDB$PAGES` 的表号,以及一条记录解压后的长度。
-const RDB_PAGES: u16 = 0;
-const PAGES_LEN: usize = 18;
 /// 记录头中的“已删除”标志。
 const DELETED: u16 = 1;
 /// 事务页中每个事务 2 位:已撤销、已提交。
@@ -85,20 +74,20 @@ pub struct View {
     tips: Vec<Vec<u8>>,
 }
 
-fn long(page: &[u8], at: usize) -> u32 {
+pub(crate) fn long(page: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
 }
 
-fn word(page: &[u8], at: usize) -> u16 {
+pub(crate) fn word(page: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([page[at], page[at + 1]])
 }
 
-fn out_of_memory<E>(_: E) -> io::Error {
+pub(crate) fn out_of_memory<E>(_: E) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
 
 /// 读第 `number` 页。超出文件末尾时返回 false。
-fn read_page(f: &mut (impl Read + Seek), number: u32, page: &mut [u8]) -> io::Result<bool> {
+pub(crate) fn read_page(f: &mut (impl Read + Seek), number: u32, page: &mut [u8]) -> io::Result<bool> {
     f.seek(SeekFrom::Start(u64::from(number) * page.len() as u64))?;
     match f.read_exact(page) {
         Ok(()) => Ok(true),
@@ -118,7 +107,9 @@ impl View {
             return Ok(View::blind(page_size));
         }
         let last = long(&page, HDR_LAST);
-        let mut places = tip_places(f, long(&page, HDR_PAGES), page_size)?;
+        // 事务页的序号 → 页号。
+        let tips = catalog(f, page_size, None)?.into_iter().filter(|c| c.relation == RDB_PAGES && c.kind == u16::from(PAGE_TYPE_TIP));
+        let mut places: BTreeMap<u32, u32> = tips.map(|c| (c.sequence, c.page)).collect();
         let per_page = (u32::from(page_size) - BITS_START as u32) * 4;
         let mut view = View { page_size, last, tips: Vec::new() };
         let mut sequence = places.keys().next().copied();
@@ -175,10 +166,30 @@ impl View {
         state == COMMITTED || transaction > self.last && state != DEAD
     }
 
+    /// 从 `below` 往前,状态连续读得出来的事务中,最早的没有提交的一个。没有时返回 `below`。
+    fn first_uncommitted(&self, below: u32) -> u32 {
+        let per_page = (u32::from(self.page_size) - BITS_START as u32) * 4;
+        let mut first = below;
+        for tip in (0..=below.saturating_sub(1) / per_page).rev() {
+            let Some(bits) = self.tips.get(tip as usize).filter(|t| !t.is_empty()) else { break };
+            // 从前往后找到第一个就行。四个事务都已提交时一个字节是 0xff。
+            let start = tip * per_page;
+            let end = below.min(start + per_page);
+            let found = (0..bits.len() as u32).filter(|&i| bits[i as usize] != 0xff).flat_map(|i| (0..4).map(move |n| start + i * 4 + n));
+            first = found.take_while(|&t| t < end).find(|&t| t > 0 && !self.committed(t)).unwrap_or(first);
+        }
+        first
+    }
+
+    /// 不管事务的状态,只看最新的版本。
+    pub(crate) fn newest(page: &[u8], offset: usize) -> Fate {
+        if word(page, offset + 10) & DELETED != 0 { Fate::Gone } else { Fate::Live }
+    }
+
     /// 页中 `offset` 处的这个版本决定了什么。
-    fn version(&self, page: &[u8], offset: usize) -> Fate {
+    pub(crate) fn version(&self, page: &[u8], offset: usize) -> Fate {
         if self.committed(long(page, offset)) {
-            return if word(page, offset + 10) & DELETED != 0 { Fate::Gone } else { Fate::Live };
+            return View::newest(page, offset);
         }
         match long(page, offset + 4) {
             0 => Fate::Pending,
@@ -196,7 +207,13 @@ impl View {
     /// 沿着旧版本找到已提交的版本,逐条给出结果,清空 `olds`。
     ///
     /// 每一轮按页号的顺序读,每页只读一次。旧版本连成一圈时,轮数用完就结束。
-    pub fn resolve(&self, f: &mut (impl Read + Seek), olds: &mut Vec<Older>, mut each: impl FnMut(&Older, Fate)) -> io::Result<()> {
+    /// `each` 的最后一项是这个版本的内容,没有解压。
+    pub(crate) fn resolve(
+        &self,
+        f: &mut (impl Read + Seek),
+        olds: &mut Vec<Older>,
+        mut each: impl FnMut(&Older, Fate, Option<&[u8]>),
+    ) -> io::Result<()> {
         let mut page = vec![0; self.page_size.into()];
         for _ in 0..MAX_VERSIONS {
             if olds.is_empty() {
@@ -217,12 +234,12 @@ impl View {
                         olds[left] = Older { page, line, ..old };
                         left += 1;
                     }
-                    fate => each(&old, fate),
+                    fate => each(&old, fate, row(&page, old.line).map(|r| &page[r][RECORD_HEADER_LEN..])),
                 }
             }
             olds.truncate(left);
         }
-        olds.drain(..).for_each(|old| each(&old, Fate::Broken));
+        olds.drain(..).for_each(|old| each(&old, Fate::Broken, None));
         Ok(())
     }
 
@@ -261,160 +278,28 @@ impl View {
     }
 }
 
-/// 事务页的序号 → 页号,取自 `RDB$PAGES`。`first` 是它的第一个指针页。
-fn tip_places(f: &mut (impl Read + Seek), first: u32, page_size: u16) -> io::Result<BTreeMap<u32, u32>> {
-    let (mut found, mut pointer) = (BTreeMap::new(), vec![0; page_size.into()]);
-    let mut page = pointer.clone();
-    let mut next = first;
-    let mut sequence = 0;
-    // 序号必须依次增加,所以指针页连成一圈时也会结束。
-    while next != 0 && read_page(f, next, &mut pointer)? {
-        if pointer[0] != PAGE_TYPE_POINTER || word(&pointer, PTR_RELATION) != RDB_PAGES || long(&pointer, 16) != sequence {
-            break;
-        }
-        sequence += 1;
-        next = long(&pointer, PTR_NEXT);
-        for number in pointers(&pointer) {
-            if !read_page(f, number, &mut page)? {
-                continue;
-            }
-            primary_rows(&page, RDB_PAGES, |_, offset| {
-                // 数据页清单、删除标志和旧版本之外,每条记录是:4 字节空值标志、页号、表号、序号、页类型。
-                let Some(slot) = (0..usize::from(word(&page, 22))).map(|i| 24 + 4 * i).find(|&e| usize::from(word(&page, e)) == offset)
-                else {
-                    return;
-                };
-                let end = offset + usize::from(word(&page, slot + 2));
-                let deleted = word(&page, offset + 10) & DELETED != 0;
-                let data = page.get(offset + RECORD_HEADER_LEN..end).filter(|_| !deleted);
-                if let Some(r) = data.and_then(|d| unpack(d, PAGES_LEN)) {
-                    if word(&r, 8) == 0 && word(&r, 16) == u16::from(PAGE_TYPE_TIP) {
-                        found.insert(long(&r, 12), long(&r, 4));
-                    }
-                }
-            });
-        }
-    }
-    Ok(found)
-}
-
-/// 指针页中的数据页页号。
-fn pointers(page: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    let count = usize::from(word(page, PTR_COUNT)).min((page.len() - PTR_START) / 4);
-    (0..count).map(|i| long(page, PTR_START + 4 * i)).filter(|&n| n != 0)
-}
-
-/// 空闲页清单中标为空闲的页,每页一位。清单读不出来的部分不算空闲。
-struct Free(Vec<u8>);
-
-impl Free {
-    fn read(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Free> {
-        let pages = f.seek(SeekFrom::End(0))? / u64::from(page_size);
-        let bytes = usize::from(page_size) - BITS_START;
-        let (mut bits, mut page) = (Vec::new(), vec![0; page_size.into()]);
-        let count = pages.div_ceil(bytes as u64 * 8) as usize;
-        bits.try_reserve_exact(count * bytes).map_err(out_of_memory)?;
-        for i in 0..count {
-            // 第一份清单在第 1 页,之后的在它所管范围的前一页。
-            let at = if i == 0 { 1 } else { i * bytes * 8 - 1 };
-            let readable = read_page(f, at as u32, &mut page)? && page[0] == PAGE_TYPE_PIP;
-            if !readable {
-                page.fill(0);
-            }
-            bits.extend_from_slice(&page[BITS_START..]);
-        }
-        Ok(Free(bits))
-    }
-
-    fn contains(&self, page: u32) -> bool {
-        self.0.get(page as usize / 8).is_some_and(|b| b >> (page % 8) & 1 == 1)
-    }
-}
-
-/// 已经释放、但内容还留在文件中的页:删除表时,它的数据页原样留着。
-///
-/// 只有空闲页清单说它空闲,并且没有指针页指向它时才算。`Released` 在扫描整个文件之后才能使用。
-pub struct Released {
-    free: Free,
-    /// 标为空闲,却仍有指针页指向的(表号、页号)。
-    used: Vec<(u16, u32)>,
-}
-
-impl Released {
-    pub fn read(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Released> {
-        Ok(Released { free: Free::read(f, page_size)?, used: Vec::new() })
-    }
-
-    /// 扫描时逐页调用。
-    pub fn see(&mut self, page: &[u8]) -> io::Result<()> {
-        if page[0] == PAGE_TYPE_POINTER {
-            let relation = word(page, PTR_RELATION);
-            for number in pointers(page).filter(|&n| self.free.contains(n)) {
-                self.used.try_reserve(1).map_err(out_of_memory)?;
-                self.used.push((relation, number));
-            }
-        }
-        Ok(())
-    }
-
-    /// 扫描结束。
-    pub fn finish(&mut self) {
-        self.used.sort_unstable();
-        self.used.dedup();
-    }
-
-    pub fn contains(&self, relation: u16, page: u32) -> bool {
-        self.free.contains(page) && self.used.binary_search(&(relation, page)).is_err()
-    }
-}
-
-/// 每一页由哪张表的指针页指向:0 表示没有,[`SEVERAL`] 表示不止一张表,其余是表号加 1。
-///
-/// 每页 2 字节。已经释放的指针页不算。
-struct Linked(Vec<u16>);
-
-const SEVERAL: u16 = u16::MAX;
-
-impl Linked {
-    fn new(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Linked> {
-        let pages = (f.seek(SeekFrom::End(0))? / u64::from(page_size)) as usize;
-        let mut tables = Vec::new();
-        tables.try_reserve_exact(pages).map_err(out_of_memory)?;
-        tables.resize(pages, 0);
-        Ok(Linked(tables))
-    }
-
-    fn see(&mut self, page: &[u8]) {
-        let table = word(page, PTR_RELATION).saturating_add(1);
-        for number in pointers(page) {
-            if let Some(known) = self.0.get_mut(number as usize) {
-                *known = if *known == 0 || *known == table { table } else { SEVERAL };
-            }
-        }
-    }
-
-    /// 有几张表时不能断定,当作有:删除表时中断,会留下指向别的表的指针页。
-    fn contains(&self, relation: u16, page: u32) -> bool {
-        self.0.get(page as usize).is_some_and(|&t| t == SEVERAL || t == relation.saturating_add(1))
-    }
-}
-
 /// 表号 → 记录数。
 type Counts = BTreeMap<u16, u64>;
 
-/// 整个文件的清点结果,按表号。
+/// 整个文件的清点结果,按表号。只包括用户的表。
 #[derive(Debug, Default, PartialEq)]
 pub struct Census {
     /// 有影子文件。此时没有清点。
     pub shadow: bool,
     /// 有效的记录数。没有损坏时与引擎看到的相同。
     pub live: Counts,
-    /// 其中所在的页还在使用,却没有指针页指向它的。没有损坏时为空。
+    /// 其中所在的页还在使用,却没有登记在这张表的目录中的。没有损坏时为空。
     pub unlinked: Counts,
     /// `live` 中找不到旧版本的。没有损坏时为空。
     pub broken: Counts,
+    /// 引擎读这张表时多读出的记录:同一页登记了几次,或者登记的是别的表的页。没有损坏时为空。
+    pub repeated: Counts,
+    /// 有记录在用的 BLOB 还在文件中,它们的位置却给了别的页,再也读不到。没有损坏时为空。
+    pub blobs_lost: BTreeSet<u16>,
     /// 没有提交的记录数。
     pub pending: Counts,
+    /// 各表的目录,以及其中与数据页不一致的地方。
+    pub directory: Directory,
     /// 没能清点的原因。
     pub failed: Option<&'static str>,
 }
@@ -473,51 +358,94 @@ fn memory<T>(result: io::Result<T>, failed: &mut Option<&'static str>) -> io::Re
     }
 }
 
+fn push<T>(list: &mut Vec<T>, item: T) -> io::Result<()> {
+    list.try_reserve(1).map_err(out_of_memory)?;
+    list.push(item);
+    Ok(())
+}
+
 struct Counter {
     view: View,
-    released: Released,
-    linked: Linked,
+    names: Names,
+    /// 损坏了的指针页的位置。
+    lost_places: BTreeSet<u32>,
     found: Census,
     /// 还要看旧版本的记录。
     olds: Vec<Older>,
-    /// 扫描到时还没有见到指针页指向它的数据页(表号、页号)。指针页通常在前,所以不多。
-    doubtful: Vec<(u16, u32)>,
+    /// 没有登记在正确位置的数据页,其中只有没有提交的记录的除外。正常的库中很少。
+    loose: Vec<PageRef>,
+    /// 引擎还会从别的位置读到的数据页,不论它们自己有没有正确登记。
+    elsewhere: Vec<PageRef>,
+}
+
+/// 一页上有什么。
+#[derive(Clone, Copy, Default)]
+struct Content {
+    live: u64,
+    broken: u64,
+    pending: u64,
+    blobs: bool,
+    flags: u8,
+    /// 见 [`Missing::undone`]。
+    undone: u32,
 }
 
 impl Counter {
     fn new(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Counter> {
-        Ok(Counter {
-            view: View::read(f, page_size)?,
-            released: Released::read(f, page_size)?,
-            linked: Linked::new(f, page_size)?,
-            found: Census::default(),
-            olds: Vec::new(),
-            doubtful: Vec::new(),
-        })
+        let view = View::read(f, page_size)?;
+        let (directory, names) = Directory::read(f, page_size, &view)?;
+        let lost_places = directory.lost_places();
+        let found = Census { directory, ..Census::default() };
+        Ok(Counter { view, names, lost_places, found, olds: Vec::new(), loose: Vec::new(), elsewhere: Vec::new() })
     }
 
     /// 扫描到第 `number` 页。只会因为内存不足而失败。
     fn see(&mut self, number: u32, page: &[u8]) -> io::Result<()> {
-        self.released.see(page)?;
-        if self.released.free.contains(number) {
+        let p = listed_page(page, number);
+        let (mut right, mut wrong) = (false, false);
+        for slot in self.names.of(number) {
+            if p.is_some_and(|p| Slot::from(p) == slot) && !right {
+                right = true;
+                continue;
+            }
+            wrong |= p.is_some();
+            // 引擎只看它是不是数据页。
+            push(&mut self.found.directory.wrong, Wrong { slot, page: number, misleads: page[0] == PAGE_TYPE_DATA })?;
+        }
+        let Some(p) = p else { return Ok(()) };
+        if wrong {
+            push(&mut self.elsewhere, p)?;
+        }
+        if p.relation < FIRST_USER_TABLE || self.names.released(p.relation, number) {
             return Ok(());
         }
-        if page[0] == PAGE_TYPE_POINTER {
-            self.linked.see(page);
+        if self.lost_places.contains(&number) {
+            // 指针页的位置上多半是写错了地方的一份副本。确实登记在这里的除外。
+            if !right {
+                return Ok(());
+            }
+            self.found.directory.taken(number);
         }
-        let Some(p) = data_page(page, number) else { return Ok(()) };
-        if self.count(page, p.relation)? && !self.linked.contains(p.relation, number) {
-            self.doubtful.try_reserve(1).map_err(out_of_memory)?;
-            self.doubtful.push((p.relation, number));
+        if right {
+            return self.count(page, p.relation);
         }
+        // 中断的大量写入会留下许多这样的页,其中的记录没有一条提交过。
+        let (mut pending, mut others) = (0, false);
+        for r in rows(page) {
+            let primary = word(page, r.start + 10) & NOT_PRIMARY == 0;
+            if primary && self.view.version(page, r.start) == Fate::Pending { pending += 1 } else { others = true }
+        }
+        if others {
+            return push(&mut self.loose, p);
+        }
+        add(&mut self.found.pending, p.relation, pending);
         Ok(())
     }
 
-    /// 清点一页,返回这一页上有没有可能有效的记录。
-    fn count(&mut self, page: &[u8], relation: u16) -> io::Result<bool> {
+    /// 清点一页。
+    fn count(&mut self, page: &[u8], relation: u16) -> io::Result<()> {
         self.olds.try_reserve(max_records_per_page(self.view.page_size) as usize).map_err(out_of_memory)?;
         let (mut live, mut pending) = (0, 0);
-        let before = self.olds.len();
         let olds = &mut self.olds;
         self.view.records_on(page, relation, false, |_, fate| match fate {
             Fate::Older(page, line) => olds.push(Older { page, line, relation, from: 0 }),
@@ -527,46 +455,309 @@ impl Counter {
         });
         add(&mut self.found.live, relation, live);
         add(&mut self.found.pending, relation, pending);
-        Ok(live > 0 || self.olds.len() > before)
+        Ok(())
     }
 
     fn resolve(&mut self, f: &mut (impl Read + Seek)) -> io::Result<()> {
         let found = &mut self.found;
-        self.view.resolve(f, &mut self.olds, |old, fate| {
+        self.view.resolve(f, &mut self.olds, |old, fate, _| {
             add(&mut found.live, old.relation, fate.is_live().into());
             add(&mut found.broken, old.relation, (fate == Fate::Broken).into());
             add(&mut found.pending, old.relation, (fate == Fate::Pending).into());
         })
     }
 
-    /// 再读这些页,清点其中的记录。
-    fn count_again(&mut self, f: &mut (impl Read + Seek), pages: &[(u16, u32)]) -> io::Result<()> {
-        let mut page = vec![0; self.view.page_size.into()];
-        for &(relation, number) in pages {
-            if read_page(f, number, &mut page)? {
-                self.count(&page, relation)?;
+    /// 再读这些页,逐页看有什么。`pages` 按页号排列。
+    fn look(&self, f: &mut (impl Read + Seek), pages: &[PageRef]) -> io::Result<Vec<Content>> {
+        let mut found: Vec<Content> = Vec::new();
+        found.try_reserve_exact(pages.len()).map_err(out_of_memory)?;
+        found.resize(pages.len(), Content { undone: u32::MAX, ..Content::default() });
+        let oldest = self.found.directory.oldest;
+        let (mut page, mut olds) = (vec![0; self.view.page_size.into()], Vec::new());
+        for (from, p) in pages.iter().enumerate() {
+            if read_page(f, p.page, &mut page)? {
+                olds.try_reserve(max_records_per_page(self.view.page_size) as usize).map_err(out_of_memory)?;
+                let c = &mut found[from];
+                c.flags = page[1];
+                c.blobs = rows(&page).any(|r| word(&page, r.start + 10) & BLOB != 0);
+                primary_rows(&page, p.relation, |_, offset| {
+                    let transaction = long(&page, offset);
+                    if transaction < oldest && !self.view.committed(transaction) {
+                        c.undone = c.undone.min(transaction);
+                    }
+                    match self.view.version(&page, offset) {
+                        Fate::Older(page, line) => olds.push(Older { page, line, relation: p.relation, from: from as u32 }),
+                        fate => c.add(fate),
+                    }
+                });
             }
-            if self.olds.len() >= OLD_AT_ONCE {
-                self.resolve(f)?;
+            if olds.len() >= OLD_AT_ONCE || from + 1 == pages.len() {
+                self.view.resolve(f, &mut olds, |old, fate, _| found[old.from as usize].add(fate))?;
             }
         }
-        self.resolve(f)
-    }
-
-    /// 扫描结束。这时才知道哪些页没有指针页指向,哪些页标为空闲却仍在使用。正常的库中这两种都很少。
-    fn finish(mut self, f: &mut (impl Read + Seek)) -> io::Result<Census> {
-        self.resolve(f)?;
-        self.released.finish();
-        let used = std::mem::take(&mut self.released.used);
-        self.count_again(f, &used)?;
-        let mut unlinked = std::mem::take(&mut self.doubtful);
-        unlinked.retain(|&(relation, page)| !self.linked.contains(relation, page));
-        // 这些页已经清点过,这一遍只为了知道其中有多少。
-        let mut found = std::mem::take(&mut self.found);
-        self.count_again(f, &unlinked)?;
-        found.unlinked = self.found.live;
         Ok(found)
     }
+
+    /// 扫描结束。没有正确登记的数据页中,哪些应当登记;引擎多读出了多少。正常的库中几乎没有这样的页。
+    fn finish(mut self, f: &mut (impl Read + Seek)) -> io::Result<Census> {
+        self.resolve(f)?;
+        self.found.directory.wrong.sort_unstable();
+        let mut loose = std::mem::take(&mut self.loose);
+        loose.sort_unstable();
+        let mut last = (0, Vec::new());
+        // 那个位置已经登记了正确的一页:这一页可能是它的副本,写错了地方。内容不同时,是引擎以为位置空着,
+        // 给了新的一页,这一页的记录就再也找不到了。
+        let (mut left, mut replaced) = (Vec::new(), Vec::new());
+        let (mut one, mut other) = (vec![0; self.view.page_size.into()], vec![0; self.view.page_size.into()]);
+        for p in loose {
+            let entry = self.found.directory.entry(f, p.into(), &mut last)?;
+            if entry == 0 || self.found.directory.is_wrong(p.into()) {
+                push(&mut left, p)?;
+            } else if !read_page(f, p.page, &mut one)? || !read_page(f, entry, &mut other)? || one[16..] != other[16..] {
+                push(&mut replaced, p)?;
+            }
+        }
+        let mut pages = std::mem::take(&mut self.elsewhere);
+        pages.try_reserve(left.len() + replaced.len()).map_err(out_of_memory)?;
+        pages.extend(left.iter().chain(&replaced));
+        pages.sort_unstable_by_key(|p| p.page);
+        pages.dedup();
+        let contents = self.look(f, &pages)?;
+        let content = |p: &PageRef| contents[pages.binary_search_by_key(&p.page, |p| p.page).expect("已经看过这一页")];
+
+        let same = |a: &PageRef, b: &PageRef| Slot::from(*a) == Slot::from(*b);
+        // 只有 BLOB 的页:目录完好时,中断的写入也会留下它们。有几页在同一位置时,也要看哪一页有用。
+        let (mut asked, mut with_rows) = (Vec::new(), Vec::new());
+        for group in left.chunk_by(same) {
+            if self.found.directory.readable(group[0].into()) || group.len() > 1 {
+                for p in group.iter().filter(|p| content(p).blobs && content(p).live == 0) {
+                    push(&mut asked, *p)?;
+                }
+            }
+            if group.len() > 1 {
+                for p in group.iter().filter(|p| content(p).live > 0) {
+                    push(&mut with_rows, *p)?;
+                }
+            }
+        }
+        for p in replaced.iter().filter(|p| content(p).blobs) {
+            push(&mut asked, *p)?;
+        }
+        asked.sort_unstable();
+        let used = self.blobs_in_use(f, &asked, &with_rows)?;
+        let need = |p: &PageRef| match content(p) {
+            c if c.live > 0 => Need::Rows,
+            _ if asked.binary_search(p).is_ok_and(|i| used[i]) => Need::Blobs,
+            c if c.blobs && asked.binary_search(p).is_err() => Need::Perhaps,
+            _ => Need::Nothing,
+        };
+
+        let found = &mut self.found;
+        if contents.iter().any(|c| c.undone < u32::MAX) {
+            found.directory.oldest_needed = self.view.first_uncommitted(found.directory.oldest);
+        }
+        for group in left.chunk_by(same) {
+            let best = group.iter().map(need).max().expect("至少有一页");
+            let first = group.iter().find(|p| need(p) == best).expect("至少有一页");
+            let several = group.iter().filter(|p| need(p) > Need::Perhaps).count() > 1;
+            // 有几页时只有一页是真的,所以数目按最少的算。
+            let c = group.iter().filter(|p| need(p) == best).map(content).min_by_key(|c| c.live).expect("至少有一页");
+            add(&mut found.live, first.relation, c.live);
+            add(&mut found.broken, first.relation, c.broken);
+            group.iter().for_each(|p| add(&mut found.pending, p.relation, content(p).pending));
+            if !group.iter().any(|p| self.names.of(p.page).any(|s| s.relation == p.relation)) {
+                add(&mut found.unlinked, first.relation, c.live);
+            }
+            if several {
+                found.directory.rivals.insert((*first).into());
+            } else {
+                push(&mut found.directory.missing, Missing { at: *first, flags: content(first).flags, need: best, undone: content(first).undone })?;
+            }
+        }
+        for p in &replaced {
+            let c = content(p);
+            add(&mut found.live, p.relation, c.live);
+            add(&mut found.broken, p.relation, c.broken);
+            add(&mut found.pending, p.relation, c.pending);
+            if !self.names.of(p.page).any(|s| s.relation == p.relation) {
+                add(&mut found.unlinked, p.relation, c.live);
+            }
+            if asked.binary_search(p).is_ok_and(|i| used[i]) {
+                found.blobs_lost.insert(p.relation);
+            }
+        }
+        // 每一处登记,引擎都会读一遍。其中有一遍是应当读的:这一页的记录算在 `live` 中。
+        for p in &pages {
+            let counted = found.directory.missing.binary_search_by_key(p, |m| m.at).is_ok() || replaced.binary_search(p).is_ok();
+            let right = self.names.of(p.page).any(|s| s == Slot::from(*p));
+            let mut due = right || counted;
+            for slot in self.names.of(p.page) {
+                if due && slot.relation == p.relation {
+                    due = false;
+                    continue;
+                }
+                add(&mut found.repeated, slot.relation, content(p).live);
+            }
+        }
+        Ok(self.found)
+    }
+
+    /// 这些页上的 BLOB 有没有记录在用。`pages` 按 `(表号, 序号)` 排列。
+    ///
+    /// 同一位置登记的一页,或者 `with_rows` 中的一页,也有这个 BLOB 时不算:记录用的是那一个,这里的是中断的写入留下的。
+    ///
+    /// 记录中存着 BLOB 的标识,就是它的表号和记录号,位置是 4 的倍数。要再扫描一遍文件,所以只在有这种页时才看。
+    fn blobs_in_use(&self, f: &mut (impl Read + Seek), pages: &[PageRef], with_rows: &[PageRef]) -> io::Result<Vec<bool>> {
+        let mut used = vec![false; pages.len()];
+        let page_size = self.view.page_size;
+        let tables: BTreeSet<u16> = pages.iter().map(|p| p.relation).collect();
+        let mut next = if pages.is_empty() { u32::MAX } else { 0 };
+        let mut buffer = Vec::new();
+        while next != u32::MAX && !used.iter().all(|&u| u) {
+            // 内容不在一处、或者最新的版本没有提交的记录,以及找到的标识(第几页、第几行),都等这一段读完再看。
+            let (mut later, mut hits): (Vec<(u32, u16)>, Vec<(usize, u16)>) = (Vec::new(), Vec::new());
+            let from = std::mem::replace(&mut next, u32::MAX);
+            each_page_from(f, page_size, from, |number, page| {
+                let Some(p) = listed_page(page, number).filter(|p| tables.contains(&p.relation)) else {
+                    return Ok(true);
+                };
+                if self.names.released(p.relation, number) {
+                    return Ok(true);
+                }
+                later.try_reserve(max_records_per_page(page_size) as usize).map_err(out_of_memory)?;
+                primary_rows(page, p.relation, |record, offset| {
+                    let line = line_of(record, page_size);
+                    match self.view.version(page, offset) {
+                        Fate::Live if word(page, offset + 10) & INCOMPLETE == 0 => {
+                            buffer.clear();
+                            row(page, line).into_iter().for_each(|r| expand(&page[r][RECORD_HEADER_LEN..], &mut buffer));
+                            self.blob_ids(&buffer, pages, &used, &mut hits);
+                        }
+                        Fate::Live | Fate::Older(..) => later.push((number, line)),
+                        _ => {}
+                    }
+                });
+                if later.len() + hits.len() >= OLD_AT_ONCE / 8 {
+                    next = number + 1;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            for (page, line) in later {
+                if let Some(record) = self.committed_content(f, page, line)? {
+                    self.blob_ids(&record, pages, &used, &mut hits);
+                }
+            }
+            hits.sort_unstable();
+            hits.dedup();
+            let (mut page, mut last) = (vec![0; page_size.into()], (0, Vec::new()));
+            for (i, line) in hits {
+                let mut is_blob = |f: &mut _, number| -> io::Result<bool> {
+                    Ok(read_page(f, number, &mut page)? && row(&page, line).is_some_and(|r| word(&page, r.start + 10) & BLOB != 0))
+                };
+                // 也可能只是碰巧相同的数,那里要真的有一个 BLOB。
+                if used[i] || !is_blob(f, pages[i].page)? {
+                    continue;
+                }
+                let slot: Slot = pages[i].into();
+                let entry = self.found.directory.entry(f, slot, &mut last)?;
+                let listed = entry != 0 && !self.found.directory.is_wrong(slot);
+                let mut elsewhere = listed && is_blob(f, entry)?;
+                let first = with_rows.partition_point(|p| Slot::from(*p) < slot);
+                for p in with_rows[first..].iter().take_while(|p| Slot::from(**p) == slot) {
+                    elsewhere |= is_blob(f, p.page)?;
+                }
+                used[i] = !elsewhere;
+            }
+        }
+        Ok(used)
+    }
+
+    /// 一条记录中有哪些标识指向 `pages`。
+    fn blob_ids(&self, record: &[u8], pages: &[PageRef], used: &[bool], hits: &mut Vec<(usize, u16)>) {
+        let per_page = max_records_per_page(self.view.page_size);
+        for id in record.chunks_exact(4).zip(record.chunks_exact(4).skip(1)).filter(|(a, _)| a[2] == 0 && word(a, 0) >= FIRST_USER_TABLE) {
+            let (relation, number) = (word(id.0, 0), u64::from(id.0[3]) << 32 | u64::from(long(id.1, 0)));
+            let slot = Slot { relation, sequence: (number / per_page) as u32 };
+            let first = pages.partition_point(|p| Slot::from(*p) < slot);
+            for i in (first..pages.len()).take_while(|&i| Slot::from(pages[i]) == slot).filter(|&i| !used[i]) {
+                hits.push((i, (number % per_page) as u16));
+            }
+        }
+    }
+
+    /// 一条记录最新的、已提交的版本的全部内容。找不到时返回 None。
+    fn committed_content(&self, f: &mut (impl Read + Seek), mut page: u32, mut line: u16) -> io::Result<Option<Vec<u8>>> {
+        let mut buffer = vec![0; self.view.page_size.into()];
+        let mut newer: Option<Vec<u8>> = None;
+        let mut delta = false;
+        for _ in 0..MAX_VERSIONS {
+            let Some((head, content)) = whole_record(f, page, line, &mut buffer)? else { return Ok(None) };
+            // 旧版本可能只记着与新版本不同的地方。
+            let record = match newer {
+                Some(newer) if delta => apply_changes(newer, &content),
+                _ => content,
+            };
+            if self.view.committed(long(&head, 0)) {
+                return Ok((word(&head, 10) & DELETED == 0).then_some(record));
+            }
+            (page, line, delta) = (long(&head, 4), word(&head, 8), word(&head, 10) & DELTA != 0);
+            newer = Some(record);
+            if page == 0 {
+                break;
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Content {
+    fn add(&mut self, fate: Fate) {
+        self.live += u64::from(fate.is_live());
+        self.broken += u64::from(fate == Fate::Broken);
+        self.pending += u64::from(fate == Fate::Pending);
+    }
+}
+
+/// 很长的记录分成多段时,记录头之后是下一段的页号和行号,然后才是内容。
+const NEXT_PART: usize = 16;
+const PART_HEADER_LEN: usize = 22;
+/// 一条记录最长 64 KB。
+const MAX_RECORD: usize = 1 << 16;
+
+/// 一条记录的记录头,以及各段连在一起、解压后的内容。
+fn whole_record(f: &mut (impl Read + Seek), mut page: u32, mut line: u16, buffer: &mut [u8]) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let (mut head, mut content) = (None, Vec::new());
+    // 每段至少有一个字节,各段连成一圈时也会结束。
+    for _ in 0..MAX_RECORD {
+        let range = if read_page(f, page, buffer)? { row(buffer, line) } else { None };
+        let Some(part) = range.map(|r| &buffer[r]) else { return Ok(None) };
+        head.get_or_insert_with(|| part[..RECORD_HEADER_LEN].to_vec());
+        let more = word(part, 10) & INCOMPLETE != 0;
+        let before = content.len();
+        expand(part.get(if more { PART_HEADER_LEN } else { RECORD_HEADER_LEN }..).unwrap_or(&[]), &mut content);
+        if !more || content.len() > MAX_RECORD || content.len() == before {
+            break;
+        }
+        (page, line) = (long(part, NEXT_PART), word(part, NEXT_PART + 4));
+    }
+    Ok(head.map(|head| (head, content)))
+}
+
+/// 由新版本得到旧版本:正数 n 之后是 n 个不同的字节,负数 -n 表示有 n 个字节相同。
+fn apply_changes(mut record: Vec<u8>, mut changes: &[u8]) -> Vec<u8> {
+    let mut at = 0;
+    while let [control, rest @ ..] = changes {
+        let n = usize::from((*control as i8).unsigned_abs());
+        changes = rest;
+        if (*control as i8) > 0 {
+            let n = n.min(rest.len()).min(record.len() - at);
+            record[at..at + n].copy_from_slice(&rest[..n]);
+            changes = &rest[n..];
+        }
+        at = (at + n).min(record.len());
+    }
+    record
 }
 
 fn add(counts: &mut Counts, relation: u16, n: u64) {
@@ -576,46 +767,34 @@ fn add(counts: &mut Counts, relation: u16, n: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::rawpage::PAGE_TYPE_DATA;
+    use crate::pointer::{COUNT, HDR_PAGES, PAGES_LEN, PAGE_TYPE_PIP, PAGE_TYPE_POINTER, RELATION, START};
     use std::io::Cursor;
 
-    const PS: usize = 1024;
+    pub(crate) const PS: usize = 1024;
     const PER_TIP: u32 = (PS as u32 - 20) * 4;
 
-    fn put(p: &mut [u8], at: usize, bytes: &[u8]) {
+    pub(crate) fn put(p: &mut [u8], at: usize, bytes: &[u8]) {
         p[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
-    struct Fake(Vec<u8>);
+    /// 最后一项是 `RDB$PAGES` 的内容:页号 → 表号、页类型、序号。
+    #[derive(Clone)]
+    pub(crate) struct Fake(pub Vec<u8>, BTreeMap<u32, (u16, u8, u32)>);
 
     impl Fake {
-        /// 第 0 页文件头,1 空闲页清单,2 是 `RDB$PAGES` 的指针页,3 是它的数据页,4、5 是事务页,6 是表 128 的指针页。
-        fn new(last: u32, pages: usize) -> Fake {
-            let mut f = Fake(vec![0; pages * PS]);
+        /// 第 0 页文件头,1 空闲页清单,2 是 `RDB$PAGES` 的指针页,3 是它的数据页,4、5 是事务页。
+        pub fn new(last: u32, pages: usize) -> Fake {
+            let mut f = Fake(vec![0; pages * PS], BTreeMap::new());
             f.page(0)[0] = 1;
             for (at, n) in [(HDR_PAGES, 2), (HDR_LAST, last)] {
                 put(f.page(0), at, &n.to_le_bytes());
             }
             f.page(1)[0] = PAGE_TYPE_PIP;
             f.pointer(2, RDB_PAGES, &[3]);
-            f.data(3, RDB_PAGES, &[]);
-            let row = |number: u32, sequence: u32| {
-                let mut r = vec![0; PAGES_LEN];
-                put(&mut r, 4, &number.to_le_bytes());
-                put(&mut r, 12, &sequence.to_le_bytes());
-                put(&mut r, 16, &u16::from(PAGE_TYPE_TIP).to_le_bytes());
-                r.insert(0, PAGES_LEN as u8);
-                r
-            };
             // 只记着第一个事务页,第二个要由它的“下一页”找到。
-            let content = row(4, 0);
-            let p = f.page(3);
-            put(p, 22, &1u16.to_le_bytes());
-            put(p, 24, &500u16.to_le_bytes());
-            put(p, 26, &(13 + content.len() as u16).to_le_bytes());
-            put(p, 513, &content);
+            f.claim(4, RDB_PAGES, PAGE_TYPE_TIP, 0);
             for (page, next) in [(4, 5u32), (5, 0)] {
                 f.page(page)[0] = PAGE_TYPE_TIP;
                 put(f.page(page), 16, &next.to_le_bytes());
@@ -623,26 +802,74 @@ mod tests {
             f
         }
 
-        fn page(&mut self, n: usize) -> &mut [u8] {
+        /// 在 `RDB$PAGES` 中记下第 `page` 页的用途。
+        pub fn claim(&mut self, page: u32, relation: u16, kind: u8, sequence: u32) {
+            self.1.insert(page, (relation, kind, sequence));
+            self.write_claims();
+        }
+
+        pub fn forget(&mut self, page: u32) {
+            self.1.remove(&page);
+            self.write_claims();
+        }
+
+        fn write_claims(&mut self) {
+            let claims = self.1.clone();
+            self.data(3, RDB_PAGES, &vec![(0, 0); claims.len()]);
+            for (i, (page, (relation, kind, sequence))) in claims.into_iter().enumerate() {
+                let mut r = vec![PAGES_LEN as u8, 0, 0, 0, 0];
+                r.extend(page.to_le_bytes());
+                r.extend(relation.to_le_bytes());
+                r.extend([0; 2]);
+                r.extend(sequence.to_le_bytes());
+                r.extend(u16::from(kind).to_le_bytes());
+                let at = 300 + 40 * i;
+                let p = self.page(3);
+                p[at..at + 13].fill(0);
+                put(p, 24 + 4 * i, &(at as u16).to_le_bytes());
+                put(p, 26 + 4 * i, &(13 + r.len() as u16).to_le_bytes());
+                put(p, at + 13, &r);
+            }
+        }
+
+        pub fn page(&mut self, n: usize) -> &mut [u8] {
             &mut self.0[n * PS..][..PS]
         }
 
-        fn pointer(&mut self, n: usize, relation: u16, pages: &[u32]) {
+        /// 表的第一个指针页。`data` 写的页的序号就是页号,所以登记在同样编号的项中。
+        pub fn pointer(&mut self, n: usize, relation: u16, pages: &[u32]) {
+            let list: Vec<_> = pages.iter().map(|&p| (if relation == RDB_PAGES { 0 } else { p }, p)).collect();
+            self.pointer_at(n, relation, 0, 0, &list);
+        }
+
+        /// 表的第 `sequence` 个指针页。`list`:在这一页中的第几项、页号。
+        pub fn pointer_at(&mut self, n: usize, relation: u16, sequence: u32, next: u32, list: &[(u32, u32)]) {
             let p = self.page(n);
-            p[0] = PAGE_TYPE_POINTER;
-            put(p, PTR_COUNT, &(pages.len() as u16).to_le_bytes());
-            put(p, PTR_RELATION, &relation.to_le_bytes());
-            pages.iter().enumerate().for_each(|(i, n)| put(p, PTR_START + 4 * i, &n.to_le_bytes()));
+            p.fill(0);
+            (p[0], p[1]) = (PAGE_TYPE_POINTER, u8::from(next == 0));
+            put(p, 2, &12345u16.to_le_bytes());
+            put(p, 16, &sequence.to_le_bytes());
+            put(p, 20, &next.to_le_bytes());
+            put(p, COUNT, &(list.iter().map(|e| e.0 + 1).max().unwrap_or(0) as u16).to_le_bytes());
+            put(p, RELATION, &relation.to_le_bytes());
+            list.iter().for_each(|(i, n)| put(p, START + 4 * *i as usize, &n.to_le_bytes()));
+            if relation != RDB_PAGES {
+                self.claim(n as u32, relation, PAGE_TYPE_POINTER, sequence);
+            }
         }
 
         /// 行:(事务, 标志)。
-        fn data(&mut self, n: usize, relation: u16, rows: &[(u32, u16)]) {
+        pub fn data(&mut self, n: usize, relation: u16, rows: &[(u32, u16)]) {
+            self.data_at(n, relation, n as u32, rows);
+        }
+
+        pub fn data_at(&mut self, n: usize, relation: u16, sequence: u32, rows: &[(u32, u16)]) {
             let p = self.page(n);
             p[0] = PAGE_TYPE_DATA;
-            put(p, 16, &(n as u32).to_le_bytes());
+            put(p, 16, &sequence.to_le_bytes());
             put(p, 20, &relation.to_le_bytes());
             put(p, 22, &(rows.len() as u16).to_le_bytes());
-            for (i, (transaction, flags)) in rows.iter().enumerate() {
+            for (i, (transaction, flags)) in rows.iter().enumerate().take(20) {
                 let at = 500 + 20 * i;
                 put(p, 24 + 4 * i, &(at as u16).to_le_bytes());
                 put(p, 26 + 4 * i, &20u16.to_le_bytes());
@@ -658,16 +885,16 @@ mod tests {
             put(self.page(n), at + 8, &line.to_le_bytes());
         }
 
-        fn state(&mut self, transaction: u32, state: u8) {
+        pub fn state(&mut self, transaction: u32, state: u8) {
             let n = transaction % PER_TIP;
             self.page(4 + (transaction / PER_TIP) as usize)[20 + n as usize / 4] |= state << (n % 4 * 2);
         }
 
-        fn free(&mut self, page: usize) {
+        pub fn free(&mut self, page: usize) {
             self.page(1)[20 + page / 8] |= 1 << (page % 8);
         }
 
-        fn census(&self) -> Census {
+        pub fn census(&self) -> Census {
             census(&mut Cursor::new(&self.0), PS as u16).unwrap()
         }
 
@@ -780,9 +1007,11 @@ mod tests {
         // 两张表都指向它:其中一个是删除表时留下的。
         f.pointer(7, 128, &[6, 8]);
         assert_eq!((f.counts(), unlinked(&f)), ((3, 2), 0));
-        // 指针页自己已经释放,不算。
+        // 引擎把第 8 页的 2 条也算在表 129 中。
+        assert_eq!(f.census().repeated, [(129, 2)].into());
+        // 删除表时,`RDB$PAGES` 中不再有它的指针页。
         f.pointer(11, 129, &[]);
-        f.free(7);
+        f.forget(7);
         assert_eq!(unlinked(&f), 3);
     }
 
@@ -845,6 +1074,15 @@ mod tests {
         let mut saved = Vec::new();
         view.write_to(&mut saved).unwrap();
         assert_eq!(View::read_from(&mut &saved[..]).unwrap(), view);
+    }
+
+    #[test]
+    fn old_versions_are_restored_from_differences() {
+        // 4 个相同,1 个不同,2 个相同,2 个不同;超出长度的忽略。
+        let changes = [-4i8 as u8, 1, 0xAA, -2i8 as u8, 5, 0xBB, 0xCC, 0xDD];
+        assert_eq!(apply_changes((0..9).collect(), &changes), [0, 1, 2, 3, 0xAA, 5, 6, 0xBB, 0xCC]);
+        assert_eq!(apply_changes(vec![1, 2], &[-100i8 as u8, 3, 9, 9, 9]), [1, 2]);
+        assert_eq!(apply_changes(vec![1, 2], &[]), [1, 2]);
     }
 
     #[test]

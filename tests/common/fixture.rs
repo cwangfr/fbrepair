@@ -371,3 +371,32 @@ impl Table {
         Ok(hasher.finalize().into())
     }
 }
+
+/// 指针页损坏的样本,`page_size` 是页大小:表 P(编号 128)有三个指针页,Q 的结构与它相同,B 有只存放 BLOB 的页。
+pub fn directories(path: &Path, page_size: u16) {
+    let db = create(&engine().1, path.to_str().unwrap(), "SYSDBA", page_size, 3).unwrap();
+    let ps = u32::from(page_size);
+    let columns = "(ID INTEGER, S VARCHAR(8000), N BLOB SUB_TYPE TEXT)";
+    let fill = |table: &str, rows: u32, text: u32, note: &str| {
+        format!(
+            "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < {rows}) DO BEGIN \
+             INSERT INTO {table} VALUES (:I, LPAD('', {text}, 'row ' || :I || ' '), {note}); I = I + 1; END END"
+        )
+    };
+    let small = "CASE WHEN MOD(:I, 9) = 0 THEN 'note ' || :I END";
+    let slots = (ps - 32) * 8 / 34;
+    for sql in [
+        &format!("CREATE TABLE P {columns}"),
+        &format!("CREATE TABLE Q {columns}"),
+        &format!("CREATE TABLE B {columns}"),
+        "CREATE TABLE K (ID INTEGER)",
+        // 每页两条记录。
+        &fill("P", slots * 4 + 200, ps * 2 / 5, small),
+        &fill("Q", 60, ps * 2 / 5, small),
+        // 记录和它的 BLOB 放不进同一页。
+        &fill("B", 60, ps / 3, &format!("LPAD('', {}, 'blob ' || :I || ' ')", ps * 7 / 10)),
+    ] {
+        db.exec(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

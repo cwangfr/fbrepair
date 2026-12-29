@@ -18,13 +18,14 @@ use serde_json::{json, Value as Json};
 use windows_sys::Win32::Globalization::GetACP;
 
 use crate::{
-    census::{Fate, Older, Released, View},
+    census::{Fate, Older, View},
     fb::{
         consts::*,
         db::{attach, copy_blob, AttachOpts, Column, CopyError, Db, Statement, Transaction, Value},
         svc, Fb, FbError,
     },
     header::Header,
+    pointer::Directory,
     rawpage::{data_pages, db_key, max_records_per_page, PageRef},
     repair::{die, quoted, say, say_item, text, Ctx, IDLE_LIMIT, READ, SALVAGING, STALLED, USER_TABLES},
 };
@@ -99,6 +100,10 @@ impl Salvage {
     /// 放进了新库、但有内容留空的记录数。
     pub(crate) fn incomplete(&self) -> u64 {
         self.tables.iter().map(|t| t.incomplete).sum()
+    }
+
+    pub(crate) fn array_rows(&self) -> u64 {
+        self.tables.iter().map(|t| t.array_rows).sum()
     }
 
     /// 给操作人员看的说明:只要丢了东西就写明。
@@ -845,7 +850,7 @@ fn time(n: i64) -> String {
 const ENTRY: usize = 11;
 
 /// 扫描一次文件,把数据页的清单和各事务的状态存下来。之后每次续跑都读它,不再扫描。
-/// 必须在引擎第一次打开 `work` 之前进行。
+/// 必须在引擎第一次打开 `work` 之前、改正指针页之后进行。
 ///
 /// 返回 false 表示内存不足,没有存各事务的状态:引擎找不到的记录会全部算作丢失。
 pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: &Path) -> io::Result<bool> {
@@ -853,19 +858,20 @@ pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: 
         Err(e) if e.kind() == io::ErrorKind::OutOfMemory => None,
         view => Some(view?),
     };
-    let mut released = Released::read(work, page_size)?;
-    let pages = data_pages(work, page_size, |page| released.see(page))?;
-    released.finish();
+    let known = view.is_some();
+    let view = view.unwrap_or_else(|| View::blind(page_size));
+    let names = Directory::read(work, page_size, &view)?.1;
+    let pages = data_pages(work, page_size, |_| Ok(()))?;
     let mut out = BufWriter::new(File::create(index)?);
-    view.as_ref().unwrap_or(&View::blind(page_size)).write_to(&mut out)?;
+    view.write_to(&mut out)?;
     for p in pages {
         out.write_all(&p.relation.to_le_bytes())?;
         out.write_all(&p.sequence.to_le_bytes())?;
         out.write_all(&p.page.to_le_bytes())?;
-        out.write_all(&[released.contains(p.relation, p.page).into()])?;
+        out.write_all(&[names.released(p.relation, p.page).into()])?;
     }
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(view.is_some())
+    Ok(known)
 }
 
 fn page_size(file: &mut File) -> io::Result<u16> {
@@ -985,7 +991,7 @@ impl Records<'_> {
             });
         }
         let Index { view, work, .. } = &mut *self.index;
-        view.resolve(work, &mut olds, |old, fate| found[old.from as usize].1 = fate.is_live())?;
+        view.resolve(work, &mut olds, |old, fate, _| found[old.from as usize].1 = fate.is_live())?;
         // 同一条记录在几页上都有时,有一处有效就算有效。
         found.sort_unstable_by_key(|&(record, live)| (record, !live));
         found.dedup_by_key(|r| r.0);

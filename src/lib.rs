@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod census;
 pub mod header;
+pub mod pointer;
 pub mod rawpage;
 
 #[cfg(windows)]

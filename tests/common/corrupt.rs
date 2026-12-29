@@ -62,6 +62,7 @@ const RECORD_HEADER_LEN: usize = 13;
 const DELETED: u16 = 1;
 const CHAIN: u16 = 2;
 const FRAGMENT: u16 = 4;
+const BLOB: u16 = 16;
 
 /// 损坏数据库中的一张表。数据库必须是刚由 `build` 建好的、没有影子文件,并且没有打开。
 ///
@@ -185,6 +186,81 @@ pub fn hide_data_page(path: &Path, table: &str) -> usize {
     bytes[slot..slot + 4].fill(0);
     fs::write(path, bytes).unwrap();
     raw.records_on(page, id).len()
+}
+
+/// 指针页的一项在文件中的位置。`slot` 是数据页的序号。
+fn slot_at(raw: &Raw, table: u16, slot: u32) -> usize {
+    let per_page = (raw.page_size as u32 - 32) * 8 / 34;
+    let page = raw.pointer_pages(table).into_iter().find(|&p| raw.sequence(p) == u64::from(slot / per_page)).expect("没有这个指针页");
+    page as usize * raw.page_size + 32 + 4 * (slot % per_page) as usize
+}
+
+/// 损坏 `table` 的指针页,数据页都完好。`other` 是另一张表。它们都是表的编号。
+///
+/// 返回引擎因此读不到的记录数(整张表都读不出来时没有意义),以及重复读出的、别的表的记录数。
+pub fn damage_directory(path: &Path, table: u16, other: u16, how: &str) -> (usize, usize) {
+    let raw = Raw::read(path);
+    let mut bytes = raw.bytes.clone();
+    let pointers = raw.pointer_pages(table);
+    let rows = |page: u32| raw.records_on(page, raw.word(page, 20)).len();
+    // 两个相邻的、有记录的数据页。
+    let middle = raw.middle_data_page(table);
+    let first = raw.sequence(middle) as u32;
+    let next = raw.data_pages(table).into_iter().find(|&p| raw.sequence(p) == u64::from(first) + 1).unwrap();
+    let mut set = |at: usize, page: u32| bytes[at..at + 4].copy_from_slice(&page.to_le_bytes());
+    let at = |slot| slot_at(&raw, table, slot);
+    let result = match how {
+        "empty" => {
+            set(at(first), 0);
+            (rows(middle), 0)
+        }
+        "foreign" => {
+            let page = raw.middle_data_page(other);
+            set(at(first), page);
+            (rows(middle), rows(page))
+        }
+        "twice" => {
+            set(at(first + 1), middle);
+            (rows(next), rows(middle))
+        }
+        "swapped" => {
+            set(at(first), next);
+            set(at(first + 1), middle);
+            (0, 0)
+        }
+        // 只有 BLOB 的一页。
+        "blob" => {
+            let only_blobs = |&&p: &&u32| !raw.flags(p).is_empty() && raw.flags(p).iter().all(|f| f & BLOB != 0);
+            let page = *raw.data_pages(table).iter().filter(only_blobs).nth(3).expect("没有只存放 BLOB 的页");
+            set(at(raw.sequence(page) as u32), 0);
+            (0, 0)
+        }
+        // 最后一个指针页的项数少了 5。
+        "count" => {
+            let last = *pointers.last().unwrap();
+            let (count, start) = (raw.word(last, 24), last as usize * raw.page_size);
+            assert!(count > 5);
+            bytes[start + 24..start + 26].copy_from_slice(&(count - 5).to_le_bytes());
+            let hidden = (count - 5..count).map(|i| start + 32 + 4 * usize::from(i));
+            (hidden.map(|at| rows(u32::from_le_bytes(raw.bytes[at..at + 4].try_into().unwrap()))).sum(), 0)
+        }
+        _ => {
+            let (how, n) = how.split_at(how.len() - 1);
+            let page = pointers[n.parse::<usize>().unwrap()] as usize;
+            let content = match how {
+                "zeroed" => vec![0; raw.page_size],
+                // 本应写到别处的一页写到了这里。
+                "data" => raw.page(middle).to_vec(),
+                "tip" => raw.page(raw.of_type(TIP_PAGE)[0]).to_vec(),
+                "pointer" => raw.page(raw.pointer_pages(other)[0]).to_vec(),
+                _ => panic!("未知的损坏 {how}"),
+            };
+            bytes[page * raw.page_size..][..raw.page_size].copy_from_slice(&content);
+            (0, 0)
+        }
+    };
+    fs::write(path, bytes).unwrap();
+    result
 }
 
 /// 在另一个副本中删除最后一行,取删除后的主键索引页。它比原来的页少一项,放回原处后就缺了这一行。
