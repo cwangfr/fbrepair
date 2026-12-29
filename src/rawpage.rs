@@ -30,7 +30,7 @@ pub fn db_key(relation_id: u16, record_no: u64) -> [u8; 8] {
 }
 
 /// 扫描整个文件,返回某表的候选记录号,升序去重。
-/// 末尾不足一页的部分忽略。
+/// 末尾不足一页的部分忽略。内存不足时返回错误,而不是让 32 位进程中止。
 pub fn candidate_records(
     f: &mut (impl Read + Seek),
     page_size: u16,
@@ -44,7 +44,12 @@ pub fn candidate_records(
     let mut found = Vec::new();
     loop {
         match f.read_exact(&mut page) {
-            Ok(()) => scan_page(&page, relation_id, &mut found),
+            Ok(()) => {
+                // 一页最多加入这么多项,scan_page 不会再分配内存。
+                let most = max_records_per_page(page_size) as usize;
+                found.try_reserve(most).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                scan_page(&page, relation_id, &mut found);
+            }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
@@ -172,6 +177,33 @@ mod tests {
         file.extend_from_slice(&data_page(1, 128, &[(100, 0)])[..600]);
         assert_eq!(scan(file, 128), [0]);
         assert_eq!(scan(Vec::new(), 128), [] as [u64; 0]);
+    }
+
+    /// 第一页之后的读取都失败的文件。
+    struct FailsAfterFirstPage(Cursor<Vec<u8>>);
+
+    impl Read for FailsAfterFirstPage {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() >= u64::from(PS) {
+                return Err(io::Error::from_raw_os_error(23));
+            }
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for FailsAfterFirstPage {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn scan_reports_read_errors() {
+        let mut file = data_page(0, 128, &[(100, 0)]);
+        file.extend(data_page(1, 128, &[(100, 0)]));
+        // 23 = ERROR_CRC,坏扇区。不能当成文件结束,否则后面的记录会无声消失。
+        let e = candidate_records(&mut FailsAfterFirstPage(Cursor::new(file)), PS, 128).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(23));
     }
 
     #[test]
