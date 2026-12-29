@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    census::{long, out_of_memory, read_page, word, Census, Fate, Older, View},
+    census::{long, out_of_memory, read_page, word, Census, Fate, Older, View, HDR_OLDEST},
     rawpage::{line_of, primary_rows, row, unpack, PageRef, RECORD_HEADER_LEN},
 };
 
@@ -19,9 +19,6 @@ pub(crate) const PAGE_TYPE_TIP: u8 = 3;
 pub(crate) const PAGE_TYPE_POINTER: u8 = 4;
 /// 文件头中 `RDB$PAGES` 第一个指针页的位置。
 pub(crate) const HDR_PAGES: usize = 20;
-/// 文件头中的一个事务编号:引擎不看状态,认为比它早的都已提交。清理(sweep)之后会增大,
-/// 而清理时找不到的页中可能还有更早的、撤销了的记录。
-const HDR_OLDEST: usize = 28;
 /// 空闲页清单:页头和一个 4 字节的数之后就是位图。
 const BITS_START: usize = 20;
 
@@ -55,12 +52,18 @@ pub(crate) fn slots_per_page(page_size: u16) -> u32 {
     (u32::from(page_size) - START as u32) * 8 / 34
 }
 
-/// 重建的指针页数,以及在其他指针页中改正的登记项数。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一张表的目录怎样改正了。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rebuilt {
     pub relation: u16,
+    /// 重建的指针页数。
     pub pages: u32,
+    /// 在其他指针页中改正的登记项数。
     pub slots: u32,
+    /// 有记录丢在那里、却没有补上的位置:分不清哪一页正确,或者那一页中有不知道有没有提交的记录。
+    pub left: u32,
+    /// 重建的指针页中,找不到数据页的位置。删除记录、中断的写入也会留下空位置,所以不一定是损坏。
+    pub gaps: u32,
 }
 
 /// 目录有损坏、但从文件中看不出应当怎样改正的表。
@@ -93,6 +96,8 @@ impl Claim {
 }
 
 /// 读出 `RDB$PAGES` 的全部内容。没有 `view` 时只看各记录最新的版本,不管它有没有提交。
+///
+/// 不知道有没有提交的也算:这里只用来找目录在哪里,有几种说法时不会采用。
 pub(crate) fn catalog(f: &mut (impl Read + Seek), page_size: u16, view: Option<&View>) -> io::Result<Vec<Claim>> {
     let (mut found, mut olds, mut pointer) = (Vec::new(), Vec::new(), vec![0; page_size.into()]);
     let mut page = pointer.clone();
@@ -110,21 +115,21 @@ pub(crate) fn catalog(f: &mut (impl Read + Seek), page_size: u16, view: Option<&
                 continue;
             }
             primary_rows(&page, RDB_PAGES, |record, offset| {
-                let fate = view.map_or_else(|| View::newest(&page, offset), |v| v.version(&page, offset));
+                let fate = view.map_or_else(|| View::newest(&page, offset), |v| v.version(&page, offset, true));
                 match fate {
-                    Fate::Live => {
+                    Fate::Live | Fate::Unknown => {
                         found.extend(row(&page, line_of(record, page_size)).and_then(|r| Claim::parse(&page[r][RECORD_HEADER_LEN..])));
                     }
-                    Fate::Older(page, line) => olds.push(Older { page, line, relation: RDB_PAGES, from: 0 }),
+                    Fate::Older(page, line) => olds.push(Older { page, line, relation: RDB_PAGES, listed: true, from: 0 }),
                     _ => {}
                 }
             });
         }
     }
     if let Some(view) = view {
-        view.resolve(f, &mut olds, |_, fate, content| {
-            if fate == Fate::Live {
-                found.extend(content.and_then(Claim::parse));
+        view.resolve(f, &mut olds, |_, fate, version| {
+            if matches!(fate, Fate::Live | Fate::Unknown) {
+                found.extend(version.and_then(|v| Claim::parse(&v[RECORD_HEADER_LEN..])));
             }
         })?;
     }
@@ -258,6 +263,8 @@ pub(crate) struct Missing {
     pub need: Need,
     /// 其中没有提交、引擎却会当作已提交的记录,最早的事务编号。没有时为 `u32::MAX`。
     pub undone: u32,
+    /// 不能补上:其中有不知道有没有提交的记录,或者没有办法让引擎认出没有提交的记录。
+    pub blocked: bool,
 }
 
 /// 登记在错误位置的一页。
@@ -274,7 +281,7 @@ pub(crate) struct Wrong {
 pub struct Directory {
     page_size: u16,
     /// 文件头中的 [`HDR_OLDEST`]。
-    pub(crate) oldest: u32,
+    oldest: u32,
     /// 引擎应当从哪个事务开始看状态。更早的事务的状态没有意义或者读不出来。
     pub(crate) oldest_needed: u32,
     /// 表号 → 依次的各个指针页。
@@ -283,7 +290,7 @@ pub struct Directory {
     unsure: BTreeMap<u16, &'static str>,
     /// 按位置排列,每个位置最多一项。
     pub(crate) missing: Vec<Missing>,
-    /// 有几页都像是正确的那一页。
+    /// 有几页都像是正确的那一页,内容又不同。
     pub(crate) rivals: BTreeSet<Slot>,
     /// 按位置排列。
     pub(crate) wrong: Vec<Wrong>,
@@ -303,7 +310,7 @@ impl Directory {
     pub(crate) fn read(f: &mut (impl Read + Seek), page_size: u16, view: &View) -> io::Result<(Directory, Names)> {
         let pages = u32::try_from(f.seek(SeekFrom::End(0))? / u64::from(page_size)).unwrap_or(u32::MAX);
         let mut names = Names::new(pages, Free::read(f, page_size)?)?;
-        let mut directory = Directory { page_size, ..Directory::default() };
+        let mut directory = Directory { page_size, oldest: view.oldest, oldest_needed: view.oldest, ..Directory::default() };
         let mut claims: BTreeMap<Slot, Vec<u32>> = BTreeMap::new();
         // 这个位置在 `RDB$PAGES` 中出现了几次。
         let mut uses: BTreeMap<u32, u32> = BTreeMap::new();
@@ -314,10 +321,6 @@ impl Directory {
             }
         }
         let mut page = vec![0; page_size.into()];
-        if read_page(f, 0, &mut page)? {
-            directory.oldest = long(&page, HDR_OLDEST);
-            directory.oldest_needed = directory.oldest;
-        }
         while let Some(relation) = claims.keys().next().map(|s| s.relation) {
             let mut places: Vec<Place> = Vec::new();
             let mut next = 0;
@@ -413,12 +416,8 @@ impl Directory {
 
     /// 这个没有登记的数据页应当补上。指针页完好时,中断的写入也会留下没有登记的 BLOB,所以要确实有用。
     fn wanted(&self, m: &Missing) -> bool {
-        m.need > Need::Perhaps || m.need == Need::Perhaps && self.place(m.at.into()).is_some_and(|p| p.link.is_none())
-    }
-
-    /// 补上这一页会带来没有提交的记录,又没有办法让引擎认出它们。
-    fn harmful(&self, m: &Missing) -> bool {
-        m.undone < self.oldest_needed
+        let used = m.need > Need::Perhaps || m.need == Need::Perhaps && self.place(m.at.into()).is_some_and(|p| p.link.is_none());
+        used && !m.blocked
     }
 
     /// 目录有损坏的表。登记的数据页自己损坏了不算:那时改动目录救不回任何东西。
@@ -439,19 +438,18 @@ impl Directory {
         self.missing[first..].iter().take_while(move |m| m.at.relation == relation)
     }
 
+    /// 一张表的 `rivals`。
+    fn rivals_of(&self, relation: u16) -> impl Iterator<Item = Slot> + '_ {
+        self.rivals.range(Slot { relation, sequence: 0 }..).copied().take_while(move |s| s.relation == relation)
+    }
+
     /// 不能确定一张表的目录应当是什么样子时,返回原因。
     fn undecided(&self, relation: u16) -> Option<&'static str> {
-        if self.rivals.iter().any(|s| s.relation == relation) {
-            return Some("有几个数据页都像是同一处的内容,无法确定哪一个正确");
-        }
         if let Some(why) = self.unsure.get(&relation) {
             return Some(why);
         }
-        let mut lost = self.missing_of(relation).filter(|m| m.need > Need::Perhaps);
-        if lost.clone().any(|m| self.harmful(m)) {
-            return Some("有些记录无法确定有没有保存完成");
-        }
-        lost.any(|m| self.place(m.at.into()).is_none()).then_some("有一部分目录不知道在哪里")
+        let missing = self.missing_of(relation).filter(|m| m.need > Need::Perhaps).map(|m| m.at.into());
+        missing.chain(self.rivals_of(relation)).any(|s| self.place(s).is_none()).then_some("有一部分目录不知道在哪里")
     }
 }
 
@@ -459,7 +457,8 @@ impl Directory {
 ///
 /// 补上的页中有引擎会误认为已提交的记录时,还要改文件头中的 [`HDR_OLDEST`],让引擎去看那些事务的状态。
 ///
-/// 无法确定应当怎样改正的表不重建,只去掉其中指向别处的项:引擎会把那里的内容当作这张表的记录。
+/// 分不清哪一页正确、或者那一页中有不知道有没有提交的记录时,那个位置留空,其余的照样重建。
+/// 不知道目录在哪里的表不重建,只去掉其中指向别处的项:引擎会把那里的内容当作这张表的记录。
 pub fn rebuild(f: &mut (impl Read + Write + Seek), census: &Census) -> io::Result<(Vec<Rebuilt>, Vec<Skipped>)> {
     let directory = &census.directory;
     let (mut rebuilt, mut skipped) = (Vec::new(), Vec::new());
@@ -489,7 +488,10 @@ fn write_table(
     oldest: &mut u32,
 ) -> io::Result<Rebuilt> {
     let per_page = slots_per_page(directory.page_size);
-    let mut done = Rebuilt { relation, pages: 0, slots: 0 };
+    let mut done = Rebuilt { relation, ..Rebuilt::default() };
+    // 有数据页、却没有补上的位置。
+    let mut skipped: BTreeSet<u32> = directory.rivals_of(relation).map(|s| s.sequence).collect();
+    done.left = skipped.len() as u32;
     let places = directory.tables.get(&relation).map_or(&[][..], |p| p);
     let wrong = directory.wrong.partition_point(|w| w.slot.relation < relation);
     let mut wrong = directory.wrong[wrong..].iter().take_while(|w| w.slot.relation == relation).peekable();
@@ -506,7 +508,10 @@ fn write_table(
         }
         while let Some(m) = missing.next_if(|m| m.at.sequence < end) {
             let slot = m.at.sequence - first;
-            if directory.wanted(m) && !directory.harmful(m) && (!only_wrong || changes.contains_key(&slot)) {
+            if !directory.wanted(m) {
+                skipped.insert(m.at.sequence);
+                done.left += u32::from(m.need > Need::Perhaps);
+            } else if !only_wrong || changes.contains_key(&slot) {
                 changes.insert(slot, (m.at.page, m.flags));
                 *oldest = m.undone.min(*oldest);
             }
@@ -532,6 +537,12 @@ fn write_table(
         let before = page.clone();
         for (&slot, &(number, flags)) in &changes {
             set_entry(&mut page, slot, number, flags);
+        }
+        if new {
+            // 最后一个指针页的末尾在哪里,已经无法知道。
+            let end = if i + 1 < places.len() { per_page } else { word(&page, COUNT).into() };
+            let empty = (0..end).filter(|&slot| long(&page, START + 4 * slot as usize) == 0);
+            done.gaps += empty.filter(|slot| !skipped.contains(&(first + slot))).count() as u32;
         }
         if !only_wrong {
             // 最后一项之后留着没有补上的页号时,引擎添加新页会出错。
@@ -603,14 +614,20 @@ mod tests {
         let mut new = f.clone();
         new.0 = file.into_inner();
         // 再来一次不会再有改动。
-        if skipped.is_empty() {
+        if skipped.is_empty() && rebuilt.iter().all(|r| r.left == 0) {
             assert_eq!(new.census().directory.damaged(), BTreeSet::new());
         }
-        (new, rebuilt, skipped)
+        // 空位置另外测试。
+        (new, rebuilt.into_iter().map(|r| Rebuilt { gaps: 0, ..r }).collect(), skipped)
     }
 
     fn pages(relation: u16, pages: u32, slots: u32) -> Vec<Rebuilt> {
-        vec![Rebuilt { relation, pages, slots }]
+        vec![Rebuilt { relation, pages, slots, ..Rebuilt::default() }]
+    }
+
+    /// 同上,有几处留空了。
+    fn left(pages: u32, slots: u32, left: u32) -> Vec<Rebuilt> {
+        vec![Rebuilt { relation: 128, pages, slots, left, gaps: 0 }]
     }
 
     fn untouched(f: &Fake) {
@@ -789,15 +806,6 @@ mod tests {
             assert_eq!(skipped[0].relation, 128);
             skipped[0].reason.clone()
         };
-        // 两页都有有效的记录,都没有登记。
-        let mut f = three();
-        f.page(6).fill(0);
-        f.data_at(15, 128, 1, ROW);
-        assert!(reason(&f).contains("无法确定哪一个"));
-        // 另一页没有有效的记录,就不是问题。
-        f.data_at(15, 128, 1, &[(11, 0), (0, BLOB)]);
-        same_pointers(&fixed(&f).0, &three());
-
         // `RDB$PAGES` 中没有它,或者缺少一段。
         let mut f = three();
         (6..9).for_each(|n| f.forget(n));
@@ -832,7 +840,7 @@ mod tests {
     fn misleading_entries_of_undecided_tables_are_removed() {
         let mut f = three();
         f.page(7).fill(0);
-        f.data_at(15, 128, PER + 3, ROW);
+        f.free(7);
         put(f.page(6), START + 4, &14u32.to_le_bytes());
         let (mut new, rebuilt, skipped) = fixed(&f);
         assert_eq!((rebuilt.len(), skipped.len()), (0, 1));
@@ -889,7 +897,7 @@ mod tests {
     fn undone_rows_do_not_come_back() {
         let oldest = |f: &Fake| long(&f.0, HDR_OLDEST);
         let mut f = three();
-        put(f.page(0), HDR_OLDEST, &15u32.to_le_bytes());
+        f.header(15, 15);
         // 事务 4 和 7 撤销了,7 的记录与有效的记录在同一页上。
         for n in 1..15 {
             f.state(n, if n == 4 || n == 7 { 2 } else { 3 });
@@ -907,13 +915,112 @@ mod tests {
         let mut f = good.clone();
         put(f.page(7), START + 12, &[0; 4]);
         assert_eq!(oldest(&fixed(&f).0), 15);
-        // 中间的事务状态读不出来,引擎也会读不出来:不能补上。
+        // 中间的事务状态读不出来,引擎也会读不出来:这一页不能补上,其余的照样补上。
         let mut f = good.clone();
         f.page(6).fill(0);
-        put(f.page(0), HDR_OLDEST, &9000u32.to_le_bytes());
+        f.header(9000, 0);
         put(f.page(0), 36, &9001u32.to_le_bytes());
-        let (new, rebuilt, skipped) = fixed(&f);
-        assert!(new.0 == f.0 && rebuilt.is_empty() && skipped[0].reason.contains("有没有保存完成"), "{skipped:?}");
+        let (mut new, rebuilt, _) = fixed(&f);
+        assert_eq!((&rebuilt, oldest(&new)), (&left(1, 0, 1), 9000));
+        assert_eq!((long(new.page(6), START), long(new.page(6), START + 4)), (10, 0));
+        assert_eq!(f.census().unknown, [(128, 1)].into());
+    }
+
+    /// 事务页是旧的内容时,别的表中完好的记录也会显得没有提交。这时不能让引擎去看它们的状态。
+    #[test]
+    fn the_header_is_kept_when_listed_rows_would_vanish() {
+        let mut f = three();
+        f.header(15, 0);
+        for n in 1..15 {
+            f.state(n, if n == 4 || n == 7 { 2 } else { 3 });
+        }
+        f.data_at(11, 128, 1, &[(5, 0), (7, 0)]);
+        f.page(6).fill(0);
+        let result = |f: &Fake| (fixed(f).1, long(&fixed(f).0 .0, HDR_OLDEST), f.census().unknown.get(&128).copied());
+        assert_eq!(result(&f), (pages(128, 1, 0), 4, None));
+        // 表 129 的目录完好,其中有事务 4 的记录;或者它是一条旧版本。
+        let mut g = f.clone();
+        g.data_at(14, 129, 0, &[(5, 0), (4, 0)]);
+        assert_eq!(result(&g), (left(1, 0, 1), 15, Some(1)));
+        assert_eq!(g.census().live[&129], 2);
+        let mut g = f.clone();
+        g.data_at(14, 129, 0, &[(16, 0), (4, 2)]);
+        put(g.page(14), 504, &14u32.to_le_bytes());
+        put(g.page(14), 508, &1u16.to_le_bytes());
+        assert_eq!(result(&g), (left(1, 0, 1), 15, Some(1)));
+        // 系统表。
+        let mut g = f.clone();
+        g.data_at(15, 6, 0, &[(4, 0)]);
+        assert_eq!(result(&g), (left(1, 0, 1), 15, Some(1)));
+    }
+
+    /// 有不知道有没有提交的记录的页不补上,同一张表的其他页照样补上。
+    #[test]
+    fn pages_with_unknown_rows_are_left_out() {
+        let mut f = three();
+        f.page(6).fill(0);
+        // 21 比文件头中最后一个更大。
+        f.data_at(11, 128, 1, &[(5, 0), (21, 0), (21, 0)]);
+        let (mut new, rebuilt, _) = fixed(&f);
+        assert_eq!(rebuilt, left(1, 0, 1));
+        assert_eq!((long(new.page(6), START), word(new.page(6), COUNT)), (10, 1));
+        let c = f.census();
+        assert_eq!((c.live[&128], c.unknown[&128]), (4, 2));
+        // 只有这样的记录时,不能说有记录丢在那里。
+        f.data_at(11, 128, 1, &[(21, 0)]);
+        assert_eq!(fixed(&f).1, pages(128, 1, 0));
+        assert_eq!((f.census().live[&128], f.census().unknown[&128]), (3, 1));
+        // 目录完好时,没有登记的这样一页不是目录的损坏。
+        let mut f = three();
+        f.data_at(15, 128, 2, &[(21, 0)]);
+        untouched(&f);
+        assert_eq!((f.census().unlinked, f.census().unknown), (BTreeMap::new(), [(128, 1)].into()));
+        // 那里还有在用的 BLOB。
+        f.data_at(15, 128, 2, &[(0, BLOB), (21, 0)]);
+        use_blob(&mut f, 5, 2, 0);
+        assert_eq!(f.census().blobs_lost, [128].into());
+    }
+
+    /// 分不清哪一页正确时,只有那一个位置留空。内容完全相同的几页不必分清。
+    #[test]
+    fn only_the_place_of_rivals_stays_empty() {
+        let mut f = three();
+        f.page(6).fill(0);
+        f.data_at(15, 128, 1, &[(5, 0), (5, 0)]);
+        let (mut new, rebuilt, skipped) = fixed(&f);
+        assert_eq!((rebuilt, skipped), (left(1, 0, 1), vec![]));
+        assert_eq!((long(new.page(6), START), word(new.page(6), COUNT)), (10, 1));
+        // 至少少了一条。
+        assert_eq!(f.census().live[&128], 4);
+        // 另一页没有有效的记录,就不是问题。
+        f.data_at(15, 128, 1, &[(11, 0), (0, BLOB)]);
+        same_pointers(&fixed(&f).0, &three());
+        // 那里只有无法判断的记录时也一样,但要数出来。
+        f.data_at(15, 128, 1, &[(21, 0), (21, 0)]);
+        same_pointers(&fixed(&f).0, &three());
+        assert_eq!((f.census().live[&128], f.census().unknown[&128]), (4, 2));
+        let copy = f.page(11).to_vec();
+        f.page(15).copy_from_slice(&copy);
+        let (new, rebuilt, _) = fixed(&f);
+        assert_eq!((rebuilt, f.census().live[&128]), (pages(128, 1, 0), 4));
+        same_pointers(&new, &three());
+    }
+
+    #[test]
+    fn empty_places_of_rebuilt_pages_are_counted() {
+        let gaps = |f: &Fake| rebuild(&mut Cursor::new(f.0.clone()), &f.census()).unwrap().0[0].gaps;
+        // 第一个指针页有两项,第二个的第四项才有。
+        let mut f = three();
+        f.page(6).fill(0);
+        assert_eq!(gaps(&f), PER - 2);
+        f.page(12).fill(0);
+        f.page(8).fill(0);
+        assert_eq!(gaps(&f), PER - 2);
+        f.data_at(15, 128, 2 * PER + 4, ROW);
+        assert_eq!(gaps(&f), PER - 2 + 3);
+        // 那里有数据页、但没有补上,不算。
+        f.data_at(16, 128, 2 * PER + 2, &[(21, 0)]);
+        assert_eq!(gaps(&f), PER - 2 + 2);
     }
 
     /// BLOB 的位置给了别的页:补不回去,但要说明。那里的页有这个 BLOB 时,没有登记的一页只是中断的写入留下的。
@@ -940,8 +1047,9 @@ mod tests {
         f.data_at(15, 128, 1, &[(0, BLOB)]);
         assert_eq!(fixed(&f).1, pages(128, 0, 1));
         use_blob(&mut f, 5, 1, 0);
-        let (new, rebuilt, skipped) = fixed(&f);
-        assert!(new.0 == f.0 && rebuilt.is_empty() && skipped[0].reason.contains("无法确定哪一个"), "{skipped:?}");
+        let (new, rebuilt, _) = fixed(&f);
+        assert!(new.0 == f.0 && rebuilt == left(0, 0, 1), "{rebuilt:?}");
+        assert_eq!(f.census().blobs_lost, [128].into());
         // 有记录的一页也有这个 BLOB:另一页是中断的写入留下的。
         f.data_at(11, 128, 1, &[(0, BLOB), (5, 0)]);
         let (mut new, rebuilt, _) = fixed(&f);

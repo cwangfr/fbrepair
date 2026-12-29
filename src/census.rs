@@ -15,17 +15,23 @@ use crate::{
     pointer::{catalog, Directory, Missing, Names, Need, Slot, Wrong, FIRST_USER_TABLE, PAGE_TYPE_TIP, RDB_PAGES},
     rawpage::{
         each_page_from, expand, line_of, listed_page, max_records_per_page, old_version, page_has_shadow,
-        primary_rows, row, rows, PageRef, BLOB, DELTA, INCOMPLETE, NOT_PRIMARY, PAGE_TYPE_DATA, RECORD_HEADER_LEN,
+        primary_rows, row, rows, PageRef, BLOB, DELTA, FRAGMENT, INCOMPLETE, NOT_PRIMARY, PAGE_TYPE_DATA, RECORD_HEADER_LEN,
     },
 };
 
-/// 文件头中最后一个事务的位置。
+/// 文件头中的事务编号:最早的未了结的、最早的还在进行的、最后一个。
+///
+/// 引擎不看状态,认为比第一个更早的都已提交。清理(sweep)之后它会增大,而清理时找不到的页中可能还有更早的、
+/// 撤销了的记录。
+pub(crate) const HDR_OLDEST: usize = 28;
+const HDR_ACTIVE: usize = 32;
 const HDR_LAST: usize = 36;
 /// 事务页:页头和一个 4 字节的数之后就是位图。
 const BITS_START: usize = 20;
 /// 记录头中的“已删除”标志。
 const DELETED: u16 = 1;
-/// 事务页中每个事务 2 位:已撤销、已提交。
+/// 事务页中每个事务 2 位:没有结束、已撤销、已提交。1 是两阶段提交未定。
+const ACTIVE: u8 = 0;
 const DEAD: u8 = 2;
 const COMMITTED: u8 = 3;
 /// 沿着旧版本最多找这么多步。正常的库中一两步就能找到已提交的版本。
@@ -34,12 +40,22 @@ const MAX_VERSIONS: u32 = 16;
 const OLD_AT_ONCE: usize = 1 << 20;
 const NO_MEMORY: &str = "内存不足";
 
+/// 一个事务提交了没有。不知道的,既不能当作已提交而放进新库,也不能算作丢失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Committed,
+    Not,
+    Unknown,
+}
+
 /// 一条记录是否有效,以最新的、已提交的版本为准。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
     Live,
     /// 没有已提交的版本。
     Pending,
+    /// 不知道它,或者对它的修改,有没有提交。
+    Unknown,
     /// 已经删除,或者所在的页已经释放。
     Gone,
     /// 最新的版本没有提交,要看它的旧版本,在第几页第几行。由 [`View::resolve`] 继续找。
@@ -61,6 +77,8 @@ pub struct Older {
     pub page: u32,
     pub line: u16,
     pub relation: u16,
+    /// 这条记录所在的页正确登记在目录中,见 [`View::settled`]。
+    pub listed: bool,
     /// 由调用者决定含义,用来认出是哪一条。
     pub from: u32,
 }
@@ -69,9 +87,16 @@ pub struct Older {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
     page_size: u16,
+    /// 文件头中的 [`HDR_OLDEST`]、[`HDR_ACTIVE`]、[`HDR_LAST`]。
+    pub(crate) oldest: u32,
+    active: u32,
     last: u32,
     /// 各事务页的位图,读不出来的为空。
     tips: Vec<Vec<u8>>,
+    /// 其中哪些是旧的内容:文件头说已经结束的事务,在这一页中却没有结束。
+    ///
+    /// 引擎先写事务页,再增大文件头中的编号,所以没有损坏时不会这样,不管在什么时候中断。
+    stale: Vec<bool>,
 }
 
 pub(crate) fn long(page: &[u8], at: usize) -> u32 {
@@ -106,12 +131,12 @@ impl View {
         if !read_page(f, 0, &mut page)? {
             return Ok(View::blind(page_size));
         }
-        let last = long(&page, HDR_LAST);
+        let [oldest, active, last] = [HDR_OLDEST, HDR_ACTIVE, HDR_LAST].map(|at| long(&page, at));
         // 事务页的序号 → 页号。
         let tips = catalog(f, page_size, None)?.into_iter().filter(|c| c.relation == RDB_PAGES && c.kind == u16::from(PAGE_TYPE_TIP));
         let mut places: BTreeMap<u32, u32> = tips.map(|c| (c.sequence, c.page)).collect();
         let per_page = (u32::from(page_size) - BITS_START as u32) * 4;
-        let mut view = View { page_size, last, tips: Vec::new() };
+        let mut view = View { page_size, oldest, active, last, ..View::default() };
         let mut sequence = places.keys().next().copied();
         while let Some(s) = sequence {
             // 序号来自文件,可能是乱的,但事务编号不超过 2^31,所以序号也有上限。
@@ -137,10 +162,51 @@ impl View {
             }
             sequence = places.range(s + 1..).next().map(|p| *p.0);
         }
+        view.find_stale();
         Ok(view)
     }
 
-    /// 什么都不知道时用:一切事务都算作已提交。
+    /// 一个事务页有多少个事务。
+    fn per_page(&self) -> u32 {
+        (u32::from(self.page_size) - BITS_START as u32) * 4
+    }
+
+    fn find_stale(&mut self) {
+        let (per_page, end) = (self.per_page(), self.active.min(self.last));
+        // 四个事务都有状态的字节可以跳过。
+        let unfinished = |b: u8| (b | b >> 1) & 0x55 != 0x55;
+        let stale = |(i, bits): (usize, &Vec<u8>)| {
+            let first = i as u32 * per_page;
+            let bytes = (0..bits.len() as u32).take_while(|n| first + n * 4 < end).filter(|&n| unfinished(bits[n as usize]));
+            let mut numbers = bytes.flat_map(|n| (0..4).map(move |k| (first + n * 4 + k, bits[n as usize] >> (k * 2) & 3)));
+            numbers.any(|(t, state)| t > 0 && t < end && state == ACTIVE)
+        };
+        self.stale = self.tips.iter().enumerate().map(stale).collect();
+    }
+
+    /// 有事务页读不出来,或者是旧的内容。
+    fn is_damaged(&self) -> bool {
+        let needed = (self.last / self.per_page()) as usize;
+        self.tips.len() <= needed || self.tips.iter().any(Vec::is_empty) || self.stale.contains(&true)
+    }
+
+    /// 比文件头中最后一个更大、事务页中又有它的状态的编号。
+    fn is_later(&self, transaction: u32) -> bool {
+        transaction > self.last && self.tips.get((transaction / self.per_page()) as usize).is_some_and(|t| !t.is_empty())
+    }
+
+    /// 事务页中有结果的、比文件头中最后一个更大的编号中,最大的一个。没有时为 0。
+    fn last_ended(&self) -> u32 {
+        for (i, bits) in self.tips.iter().enumerate().skip((self.last / self.per_page()) as usize).rev() {
+            if let Some(at) = bits.iter().rposition(|&b| b != 0) {
+                let last = i as u32 * self.per_page() + at as u32 * 4 + (7 - bits[at].leading_zeros()) / 2;
+                return if last > self.last { last } else { 0 };
+            }
+        }
+        0
+    }
+
+    /// 什么都不知道时用:一切事务都无法判断。
     pub fn blind(page_size: u16) -> View {
         View { page_size, ..View::default() }
     }
@@ -150,25 +216,35 @@ impl View {
         self.tips.iter().all(Vec::is_empty)
     }
 
-    /// 事务是否已提交。状态读不出来时算作已提交:宁可多报丢失,不能少报。
+    /// 事务页中的状态。
     ///
     /// 早于文件头中最早的未了结事务的,也可能是撤销了的:中断的大量写入会在文件中留下它的记录。
-    fn committed(&self, transaction: u32) -> bool {
+    pub(crate) fn state(&self, transaction: u32) -> State {
+        // 引擎建库时用的,也用于 BLOB 等。
         if transaction == 0 {
-            return true;
+            return State::Committed;
         }
-        let per_page = (u32::from(self.page_size) - BITS_START as u32) * 4;
-        let (tip, n) = (transaction / per_page, transaction % per_page);
-        let Some(bits) = self.tips.get(tip as usize).filter(|t| !t.is_empty()) else { return true };
-        let state = bits[n as usize / 4] >> (n % 4 * 2) & 3;
-        // 文件头中是最后一个已经分配的编号。比它更大的编号,说明文件头是旧的,事务页可能也是旧的,
-        // 所以“没有结束”不可信。
-        state == COMMITTED || transaction > self.last && state != DEAD
+        let (tip, n) = ((transaction / self.per_page()) as usize, transaction % self.per_page());
+        let Some(bits) = self.tips.get(tip).filter(|t| !t.is_empty()) else { return State::Unknown };
+        match bits[n as usize / 4] >> (n % 4 * 2) & 3 {
+            COMMITTED => State::Committed,
+            DEAD => State::Not,
+            // 文件头中是最后一个已经分配的编号。比它更大的编号,说明文件头是旧的,事务页可能也是旧的,
+            // 所以“没有结束”不可信。
+            _ if transaction > self.last || self.stale[tip] => State::Unknown,
+            _ => State::Not,
+        }
     }
 
-    /// 从 `below` 往前,状态连续读得出来的事务中,最早的没有提交的一个。没有时返回 `below`。
+    /// 引擎能找到的记录(`listed`),在增大 [`HDR_OLDEST`] 之前,撤销了的都已经清理掉,
+    /// 所以留下来的、更早的都已提交,不必看状态。引擎也是这样做的。
+    fn settled(&self, transaction: u32, listed: bool) -> State {
+        if listed && transaction < self.oldest { State::Committed } else { self.state(transaction) }
+    }
+
+    /// 从 `below` 往前,状态连续读得出来的事务中,最早的一个不能确定已经提交的。没有时返回 `below`。
     fn first_uncommitted(&self, below: u32) -> u32 {
-        let per_page = (u32::from(self.page_size) - BITS_START as u32) * 4;
+        let per_page = self.per_page();
         let mut first = below;
         for tip in (0..=below.saturating_sub(1) / per_page).rev() {
             let Some(bits) = self.tips.get(tip as usize).filter(|t| !t.is_empty()) else { break };
@@ -176,7 +252,7 @@ impl View {
             let start = tip * per_page;
             let end = below.min(start + per_page);
             let found = (0..bits.len() as u32).filter(|&i| bits[i as usize] != 0xff).flat_map(|i| (0..4).map(move |n| start + i * 4 + n));
-            first = found.take_while(|&t| t < end).find(|&t| t > 0 && !self.committed(t)).unwrap_or(first);
+            first = found.take_while(|&t| t < end).find(|&t| t > 0 && self.state(t) != State::Committed).unwrap_or(first);
         }
         first
     }
@@ -187,9 +263,11 @@ impl View {
     }
 
     /// 页中 `offset` 处的这个版本决定了什么。
-    pub(crate) fn version(&self, page: &[u8], offset: usize) -> Fate {
-        if self.committed(long(page, offset)) {
-            return View::newest(page, offset);
+    pub(crate) fn version(&self, page: &[u8], offset: usize, listed: bool) -> Fate {
+        match self.settled(long(page, offset), listed) {
+            State::Committed => return View::newest(page, offset),
+            State::Unknown => return Fate::Unknown,
+            State::Not => {}
         }
         match long(page, offset + 4) {
             0 => Fate::Pending,
@@ -197,17 +275,18 @@ impl View {
         }
     }
 
-    /// 一页上某表的候选记录号和各自是否有效,升序。`page` 必须是一整页;`released` 表示这一页已经释放。
-    pub fn records_on(&self, page: &[u8], relation: u16, released: bool, mut each: impl FnMut(u64, Fate)) {
+    /// 一页上某表的候选记录号和各自是否有效,升序。`page` 必须是一整页;`released` 表示这一页已经释放,
+    /// `listed` 表示它正确登记在目录中。
+    pub fn records_on(&self, page: &[u8], relation: u16, released: bool, listed: bool, mut each: impl FnMut(u64, Fate)) {
         primary_rows(page, relation, |record, offset| {
-            each(record, if released { Fate::Gone } else { self.version(page, offset) });
+            each(record, if released { Fate::Gone } else { self.version(page, offset, listed) });
         });
     }
 
     /// 沿着旧版本找到已提交的版本,逐条给出结果,清空 `olds`。
     ///
     /// 每一轮按页号的顺序读,每页只读一次。旧版本连成一圈时,轮数用完就结束。
-    /// `each` 的最后一项是这个版本的内容,没有解压。
+    /// `each` 的最后一项是这个版本,包括记录头,没有解压。
     pub(crate) fn resolve(
         &self,
         f: &mut (impl Read + Seek),
@@ -229,12 +308,12 @@ impl View {
                 };
                 loaded = Some((old.page, readable));
                 let offset = if readable { old_version(&page, old.relation, old.line) } else { None };
-                match offset.map_or(Fate::Broken, |offset| self.version(&page, offset)) {
+                match offset.map_or(Fate::Broken, |offset| self.version(&page, offset, old.listed)) {
                     Fate::Older(page, line) => {
                         olds[left] = Older { page, line, ..old };
                         left += 1;
                     }
-                    fate => each(&old, fate, row(&page, old.line).map(|r| &page[r][RECORD_HEADER_LEN..])),
+                    fate => each(&old, fate, offset.and(row(&page, old.line)).map(|r| &page[r])),
                 }
             }
             olds.truncate(left);
@@ -244,7 +323,7 @@ impl View {
     }
 
     pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
-        for n in [self.page_size.into(), self.last, self.tips.len() as u32] {
+        for n in [self.page_size.into(), self.oldest, self.active, self.last, self.tips.len() as u32] {
             out.write_all(&n.to_le_bytes())?;
         }
         for tip in &self.tips {
@@ -260,7 +339,8 @@ impl View {
             let mut b = [0; 4];
             from.read_exact(&mut b).map(|()| u32::from_le_bytes(b))
         };
-        let (page_size, last, count) = (number()? as u16, number()?, number()?);
+        let page_size = number()? as u16;
+        let (oldest, active, last, count) = (number()?, number()?, number()?, number()?);
         let mut tips = Vec::new();
         for _ in 0..count {
             let mut len = [0; 4];
@@ -274,7 +354,9 @@ impl View {
             }
             tips.push(tip);
         }
-        Ok(View { page_size, last, tips })
+        let mut view = View { page_size, oldest, active, last, tips, stale: Vec::new() };
+        view.find_stale();
+        Ok(view)
     }
 }
 
@@ -298,6 +380,12 @@ pub struct Census {
     pub blobs_lost: BTreeSet<u16>,
     /// 没有提交的记录数。
     pub pending: Counts,
+    /// 不知道有没有提交的记录数,包括不知道有没有提交的修改和删除。不在 `live` 中。没有损坏时为空。
+    pub unknown: Counts,
+    /// 事务页有损坏,或者是旧的内容。
+    pub states_damaged: bool,
+    /// 文件头是旧的时,最后一个事务应当是哪个。没有损坏时为 0。见 [`renew_header`]。
+    pub newest: u32,
     /// 各表的目录,以及其中与数据页不一致的地方。
     pub directory: Directory,
     /// 没能清点的原因。
@@ -346,6 +434,18 @@ pub fn census(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Census> 
     Ok(done.unwrap_or(Census { failed, ..Census::default() }))
 }
 
+/// 文件头是旧的时,改正副本中最后一个事务的编号。必须在引擎第一次打开它之前。
+///
+/// 否则引擎会把已经用过的编号再用一次:原来那个事务没有提交过的内容,会随着新的事务一起变成已提交的。
+pub fn renew_header(f: &mut (impl Write + Seek), census: &Census) -> io::Result<()> {
+    if census.newest > 0 {
+        f.seek(SeekFrom::Start(HDR_LAST as u64))?;
+        f.write_all(&census.newest.to_le_bytes())?;
+        f.flush()?;
+    }
+    Ok(())
+}
+
 /// 内存不足不算错误,记下原因。
 fn memory<T>(result: io::Result<T>, failed: &mut Option<&'static str>) -> io::Result<Option<T>> {
     match result {
@@ -376,7 +476,13 @@ struct Counter {
     loose: Vec<PageRef>,
     /// 引擎还会从别的位置读到的数据页,不论它们自己有没有正确登记。
     elsewhere: Vec<PageRef>,
+    /// 引擎能找到的记录中,有早于 [`HDR_OLDEST`]、状态却不是已提交的:事务页是旧的内容。
+    /// 这时不能让引擎去看那些事务的状态,否则完好的表会少掉记录。
+    doubtful: bool,
 }
+
+/// [`Older::from`] 中的标志:算作 [`Content::seen`]。
+const SEEN: u32 = 1 << 31;
 
 /// 一页上有什么。
 #[derive(Clone, Copy, Default)]
@@ -384,10 +490,15 @@ struct Content {
     live: u64,
     broken: u64,
     pending: u64,
+    unknown: u64,
+    /// 这一页登记在目录中时引擎会读出多少条。只在它登记在别处时才数。
+    seen: u64,
     blobs: bool,
     flags: u8,
     /// 见 [`Missing::undone`]。
     undone: u32,
+    /// 这样的记录有多少条。
+    undone_rows: u64,
 }
 
 impl Counter {
@@ -395,13 +506,19 @@ impl Counter {
         let view = View::read(f, page_size)?;
         let (directory, names) = Directory::read(f, page_size, &view)?;
         let lost_places = directory.lost_places();
-        let found = Census { directory, ..Census::default() };
-        Ok(Counter { view, names, lost_places, found, olds: Vec::new(), loose: Vec::new(), elsewhere: Vec::new() })
+        let (states_damaged, newest) = (view.is_damaged(), view.last_ended());
+        let found = Census { directory, states_damaged, newest, ..Census::default() };
+        let (olds, loose, elsewhere) = (Vec::new(), Vec::new(), Vec::new());
+        Ok(Counter { view, names, lost_places, found, olds, loose, elsewhere, doubtful: false })
     }
 
     /// 扫描到第 `number` 页。只会因为内存不足而失败。
     fn see(&mut self, number: u32, page: &[u8]) -> io::Result<()> {
         let p = listed_page(page, number);
+        if page[0] == PAGE_TYPE_DATA {
+            let last = rows(page).map(|r| long(page, r.start)).filter(|&t| self.view.is_later(t)).max();
+            self.found.newest = self.found.newest.max(last.unwrap_or(0));
+        }
         let (mut right, mut wrong) = (false, false);
         for slot in self.names.of(number) {
             if p.is_some_and(|p| Slot::from(p) == slot) && !right {
@@ -416,7 +533,13 @@ impl Counter {
         if wrong {
             push(&mut self.elsewhere, p)?;
         }
-        if p.relation < FIRST_USER_TABLE || self.names.released(p.relation, number) {
+        if self.names.released(p.relation, number) {
+            return Ok(());
+        }
+        if p.relation < FIRST_USER_TABLE {
+            // 系统表的目录没有读,没有释放的页都算登记了。
+            let versions = rows(page).filter(|r| word(page, r.start + 10) & (BLOB | FRAGMENT) == 0);
+            self.doubtful |= versions.map(|r| long(page, r.start)).any(|t| t < self.view.oldest && self.view.state(t) != State::Committed);
             return Ok(());
         }
         if self.lost_places.contains(&number) {
@@ -433,7 +556,7 @@ impl Counter {
         let (mut pending, mut others) = (0, false);
         for r in rows(page) {
             let primary = word(page, r.start + 10) & NOT_PRIMARY == 0;
-            if primary && self.view.version(page, r.start) == Fate::Pending { pending += 1 } else { others = true }
+            if primary && self.view.version(page, r.start, false) == Fate::Pending { pending += 1 } else { others = true }
         }
         if others {
             return push(&mut self.loose, p);
@@ -442,28 +565,31 @@ impl Counter {
         Ok(())
     }
 
-    /// 清点一页。
+    /// 清点正确登记的一页。
     fn count(&mut self, page: &[u8], relation: u16) -> io::Result<()> {
         self.olds.try_reserve(max_records_per_page(self.view.page_size) as usize).map_err(out_of_memory)?;
-        let (mut live, mut pending) = (0, 0);
-        let olds = &mut self.olds;
-        self.view.records_on(page, relation, false, |_, fate| match fate {
-            Fate::Older(page, line) => olds.push(Older { page, line, relation, from: 0 }),
-            Fate::Pending => pending += 1,
-            Fate::Gone => {}
-            Fate::Live | Fate::Broken => live += 1,
+        let mut c = Content::default();
+        let (olds, view) = (&mut self.olds, &self.view);
+        primary_rows(page, relation, |_, offset| {
+            let transaction = long(page, offset);
+            self.doubtful |= transaction < view.oldest && view.state(transaction) != State::Committed;
+            match view.version(page, offset, true) {
+                Fate::Older(page, line) => olds.push(Older { page, line, relation, listed: true, from: 0 }),
+                fate => c.add(fate),
+            }
         });
-        add(&mut self.found.live, relation, live);
-        add(&mut self.found.pending, relation, pending);
+        self.found.add(relation, &c);
         Ok(())
     }
 
     fn resolve(&mut self, f: &mut (impl Read + Seek)) -> io::Result<()> {
-        let found = &mut self.found;
-        self.view.resolve(f, &mut self.olds, |old, fate, _| {
-            add(&mut found.live, old.relation, fate.is_live().into());
-            add(&mut found.broken, old.relation, (fate == Fate::Broken).into());
-            add(&mut found.pending, old.relation, (fate == Fate::Pending).into());
+        let (found, view, doubtful) = (&mut self.found, &self.view, &mut self.doubtful);
+        view.resolve(f, &mut self.olds, |old, fate, version| {
+            let mut c = Content::default();
+            c.add(fate);
+            found.add(old.relation, &c);
+            let transaction = version.map_or(0, |v| long(v, 0));
+            *doubtful |= transaction < view.oldest && view.state(transaction) != State::Committed;
         })
     }
 
@@ -472,27 +598,39 @@ impl Counter {
         let mut found: Vec<Content> = Vec::new();
         found.try_reserve_exact(pages.len()).map_err(out_of_memory)?;
         found.resize(pages.len(), Content { undone: u32::MAX, ..Content::default() });
-        let oldest = self.found.directory.oldest;
+        let oldest = self.view.oldest;
         let (mut page, mut olds) = (vec![0; self.view.page_size.into()], Vec::new());
         for (from, p) in pages.iter().enumerate() {
             if read_page(f, p.page, &mut page)? {
-                olds.try_reserve(max_records_per_page(self.view.page_size) as usize).map_err(out_of_memory)?;
+                olds.try_reserve(2 * max_records_per_page(self.view.page_size) as usize).map_err(out_of_memory)?;
                 let c = &mut found[from];
                 c.flags = page[1];
                 c.blobs = rows(&page).any(|r| word(&page, r.start + 10) & BLOB != 0);
+                let listed = self.names.of(p.page).next().is_some();
                 primary_rows(&page, p.relation, |_, offset| {
                     let transaction = long(&page, offset);
-                    if transaction < oldest && !self.view.committed(transaction) {
+                    if transaction < oldest && self.view.state(transaction) == State::Not {
                         c.undone = c.undone.min(transaction);
+                        c.undone_rows += 1;
                     }
-                    match self.view.version(&page, offset) {
-                        Fate::Older(page, line) => olds.push(Older { page, line, relation: p.relation, from: from as u32 }),
+                    let older = |page, line, listed, from| Older { page, line, relation: p.relation, listed, from };
+                    match self.view.version(&page, offset, false) {
+                        Fate::Older(page, line) => olds.push(older(page, line, false, from as u32)),
                         fate => c.add(fate),
+                    }
+                    if listed {
+                        match self.view.version(&page, offset, true) {
+                            Fate::Older(page, line) => olds.push(older(page, line, true, from as u32 | SEEN)),
+                            fate => c.seen += u64::from(fate.is_live()),
+                        }
                     }
                 });
             }
             if olds.len() >= OLD_AT_ONCE || from + 1 == pages.len() {
-                self.view.resolve(f, &mut olds, |old, fate, _| found[old.from as usize].add(fate))?;
+                self.view.resolve(f, &mut olds, |old, fate, _| {
+                    let c = &mut found[(old.from & !SEEN) as usize];
+                    if old.from & SEEN == 0 { c.add(fate) } else { c.seen += u64::from(fate.is_live()) }
+                })?;
             }
         }
         Ok(found)
@@ -525,14 +663,40 @@ impl Counter {
         let contents = self.look(f, &pages)?;
         let content = |p: &PageRef| contents[pages.binary_search_by_key(&p.page, |p| p.page).expect("已经看过这一页")];
 
+        // 引擎把早于 `oldest` 的都当作已提交。补上的页中有这样的、撤销了的记录时,要让引擎去看它们的状态。
+        if contents.iter().any(|c| c.undone < u32::MAX) && !self.doubtful {
+            self.found.directory.oldest_needed = self.view.first_uncommitted(self.view.oldest);
+        }
+        let needed = self.found.directory.oldest_needed;
+        // 这些页不能补上:其中有不知道有没有提交的记录,或者会带来没有提交的记录。
+        let blocked = |p: &PageRef| content(p).unknown > 0 || content(p).undone < needed;
+
         let same = |a: &PageRef, b: &PageRef| Slot::from(*a) == Slot::from(*b);
+        // 内容完全相同的几页只留一页。
+        let mut distinct: Vec<PageRef> = Vec::new();
+        distinct.try_reserve_exact(left.len()).map_err(out_of_memory)?;
+        for group in left.chunk_by(same) {
+            let from = distinct.len();
+            for p in group {
+                let mut copy = false;
+                if group.len() > 1 && read_page(f, p.page, &mut one)? {
+                    for q in &distinct[from..] {
+                        copy |= read_page(f, q.page, &mut other)? && one[16..] == other[16..];
+                    }
+                }
+                if !copy {
+                    distinct.push(*p);
+                }
+            }
+        }
+        let left = distinct;
         // 只有 BLOB 的页:目录完好时,中断的写入也会留下它们。有几页在同一位置时,也要看哪一页有用。
+        // 不能补上的页中有在用的 BLOB 时,要说明。
         let (mut asked, mut with_rows) = (Vec::new(), Vec::new());
         for group in left.chunk_by(same) {
-            if self.found.directory.readable(group[0].into()) || group.len() > 1 {
-                for p in group.iter().filter(|p| content(p).blobs && content(p).live == 0) {
-                    push(&mut asked, *p)?;
-                }
+            let unsure = self.found.directory.readable(group[0].into()) || group.len() > 1;
+            for p in group.iter().filter(|p| content(p).blobs && (unsure && content(p).live == 0 || blocked(p))) {
+                push(&mut asked, *p)?;
             }
             if group.len() > 1 {
                 for p in group.iter().filter(|p| content(p).live > 0) {
@@ -545,17 +709,15 @@ impl Counter {
         }
         asked.sort_unstable();
         let used = self.blobs_in_use(f, &asked, &with_rows)?;
+        let in_use = |p: &PageRef| asked.binary_search(p).is_ok_and(|i| used[i]);
         let need = |p: &PageRef| match content(p) {
             c if c.live > 0 => Need::Rows,
-            _ if asked.binary_search(p).is_ok_and(|i| used[i]) => Need::Blobs,
+            _ if in_use(p) => Need::Blobs,
             c if c.blobs && asked.binary_search(p).is_err() => Need::Perhaps,
             _ => Need::Nothing,
         };
 
         let found = &mut self.found;
-        if contents.iter().any(|c| c.undone < u32::MAX) {
-            found.directory.oldest_needed = self.view.first_uncommitted(found.directory.oldest);
-        }
         for group in left.chunk_by(same) {
             let best = group.iter().map(need).max().expect("至少有一页");
             let first = group.iter().find(|p| need(p) == best).expect("至少有一页");
@@ -564,25 +726,33 @@ impl Counter {
             let c = group.iter().filter(|p| need(p) == best).map(content).min_by_key(|c| c.live).expect("至少有一页");
             add(&mut found.live, first.relation, c.live);
             add(&mut found.broken, first.relation, c.broken);
-            group.iter().for_each(|p| add(&mut found.pending, p.relation, content(p).pending));
+            for p in group {
+                let c = content(p);
+                // 撤销了的记录不在补上的页中时,与平常一样。
+                let doubted = if c.undone < needed { c.undone_rows.min(c.pending) } else { 0 };
+                add(&mut found.pending, p.relation, c.pending - doubted);
+                add(&mut found.unknown, p.relation, c.unknown + doubted);
+                if in_use(p) && (several || blocked(p)) {
+                    found.blobs_lost.insert(p.relation);
+                }
+            }
             if !group.iter().any(|p| self.names.of(p.page).any(|s| s.relation == p.relation)) {
                 add(&mut found.unlinked, first.relation, c.live);
             }
             if several {
                 found.directory.rivals.insert((*first).into());
             } else {
-                push(&mut found.directory.missing, Missing { at: *first, flags: content(first).flags, need: best, undone: content(first).undone })?;
+                let m = Missing { at: *first, flags: content(first).flags, need: best, undone: content(first).undone, blocked: blocked(first) };
+                push(&mut found.directory.missing, m)?;
             }
         }
         for p in &replaced {
             let c = content(p);
-            add(&mut found.live, p.relation, c.live);
-            add(&mut found.broken, p.relation, c.broken);
-            add(&mut found.pending, p.relation, c.pending);
+            found.add(p.relation, &c);
             if !self.names.of(p.page).any(|s| s.relation == p.relation) {
                 add(&mut found.unlinked, p.relation, c.live);
             }
-            if asked.binary_search(p).is_ok_and(|i| used[i]) {
+            if in_use(p) {
                 found.blobs_lost.insert(p.relation);
             }
         }
@@ -596,7 +766,7 @@ impl Counter {
                     due = false;
                     continue;
                 }
-                add(&mut found.repeated, slot.relation, content(p).live);
+                add(&mut found.repeated, slot.relation, content(p).seen);
             }
         }
         Ok(self.found)
@@ -604,7 +774,7 @@ impl Counter {
 
     /// 这些页上的 BLOB 有没有记录在用。`pages` 按 `(表号, 序号)` 排列。
     ///
-    /// 同一位置登记的一页,或者 `with_rows` 中的一页,也有这个 BLOB 时不算:记录用的是那一个,这里的是中断的写入留下的。
+    /// 同一位置登记的一页,或者 `with_rows` 中的另一页,也有这个 BLOB 时不算:记录用的是那一个,这里的是中断的写入留下的。
     ///
     /// 记录中存着 BLOB 的标识,就是它的表号和记录号,位置是 4 的倍数。要再扫描一遍文件,所以只在有这种页时才看。
     fn blobs_in_use(&self, f: &mut (impl Read + Seek), pages: &[PageRef], with_rows: &[PageRef]) -> io::Result<Vec<bool>> {
@@ -615,7 +785,7 @@ impl Counter {
         let mut buffer = Vec::new();
         while next != u32::MAX && !used.iter().all(|&u| u) {
             // 内容不在一处、或者最新的版本没有提交的记录,以及找到的标识(第几页、第几行),都等这一段读完再看。
-            let (mut later, mut hits): (Vec<(u32, u16)>, Vec<(usize, u16)>) = (Vec::new(), Vec::new());
+            let (mut later, mut hits): (Vec<(u32, u16, bool)>, Vec<(usize, u16)>) = (Vec::new(), Vec::new());
             let from = std::mem::replace(&mut next, u32::MAX);
             each_page_from(f, page_size, from, |number, page| {
                 let Some(p) = listed_page(page, number).filter(|p| tables.contains(&p.relation)) else {
@@ -625,15 +795,16 @@ impl Counter {
                     return Ok(true);
                 }
                 later.try_reserve(max_records_per_page(page_size) as usize).map_err(out_of_memory)?;
+                let listed = self.names.of(number).any(|s| s == p.into());
                 primary_rows(page, p.relation, |record, offset| {
                     let line = line_of(record, page_size);
-                    match self.view.version(page, offset) {
+                    match self.view.version(page, offset, listed) {
                         Fate::Live if word(page, offset + 10) & INCOMPLETE == 0 => {
                             buffer.clear();
                             row(page, line).into_iter().for_each(|r| expand(&page[r][RECORD_HEADER_LEN..], &mut buffer));
                             self.blob_ids(&buffer, pages, &used, &mut hits);
                         }
-                        Fate::Live | Fate::Older(..) => later.push((number, line)),
+                        Fate::Live | Fate::Older(..) => later.push((number, line, listed)),
                         _ => {}
                     }
                 });
@@ -643,8 +814,8 @@ impl Counter {
                 }
                 Ok(true)
             })?;
-            for (page, line) in later {
-                if let Some(record) = self.committed_content(f, page, line)? {
+            for (page, line, listed) in later {
+                if let Some(record) = self.committed_content(f, page, line, listed)? {
                     self.blob_ids(&record, pages, &used, &mut hits);
                 }
             }
@@ -664,7 +835,7 @@ impl Counter {
                 let listed = entry != 0 && !self.found.directory.is_wrong(slot);
                 let mut elsewhere = listed && is_blob(f, entry)?;
                 let first = with_rows.partition_point(|p| Slot::from(*p) < slot);
-                for p in with_rows[first..].iter().take_while(|p| Slot::from(**p) == slot) {
+                for p in with_rows[first..].iter().take_while(|p| Slot::from(**p) == slot).filter(|p| **p != pages[i]) {
                     elsewhere |= is_blob(f, p.page)?;
                 }
                 used[i] = !elsewhere;
@@ -687,7 +858,7 @@ impl Counter {
     }
 
     /// 一条记录最新的、已提交的版本的全部内容。找不到时返回 None。
-    fn committed_content(&self, f: &mut (impl Read + Seek), mut page: u32, mut line: u16) -> io::Result<Option<Vec<u8>>> {
+    fn committed_content(&self, f: &mut (impl Read + Seek), mut page: u32, mut line: u16, listed: bool) -> io::Result<Option<Vec<u8>>> {
         let mut buffer = vec![0; self.view.page_size.into()];
         let mut newer: Option<Vec<u8>> = None;
         let mut delta = false;
@@ -698,8 +869,10 @@ impl Counter {
                 Some(newer) if delta => apply_changes(newer, &content),
                 _ => content,
             };
-            if self.view.committed(long(&head, 0)) {
-                return Ok((word(&head, 10) & DELETED == 0).then_some(record));
+            match self.view.settled(long(&head, 0), listed) {
+                State::Committed => return Ok((word(&head, 10) & DELETED == 0).then_some(record)),
+                State::Unknown => break,
+                State::Not => {}
             }
             (page, line, delta) = (long(&head, 4), word(&head, 8), word(&head, 10) & DELTA != 0);
             newer = Some(record);
@@ -716,6 +889,16 @@ impl Content {
         self.live += u64::from(fate.is_live());
         self.broken += u64::from(fate == Fate::Broken);
         self.pending += u64::from(fate == Fate::Pending);
+        self.unknown += u64::from(fate == Fate::Unknown);
+    }
+}
+
+impl Census {
+    fn add(&mut self, relation: u16, c: &Content) {
+        add(&mut self.live, relation, c.live);
+        add(&mut self.broken, relation, c.broken);
+        add(&mut self.pending, relation, c.pending);
+        add(&mut self.unknown, relation, c.unknown);
     }
 }
 
@@ -898,6 +1081,12 @@ pub(crate) mod tests {
             census(&mut Cursor::new(&self.0), PS as u16).unwrap()
         }
 
+        /// 文件头中最早的未了结的、最早的还在进行的事务。
+        pub fn header(&mut self, oldest: u32, active: u32) {
+            put(self.page(0), HDR_OLDEST, &oldest.to_le_bytes());
+            put(self.page(0), HDR_ACTIVE, &active.to_le_bytes());
+        }
+
         /// 表 128 有效的和没有提交的记录数。
         fn counts(&self) -> (u64, u64) {
             let c = self.census();
@@ -914,9 +1103,9 @@ pub(crate) mod tests {
         for (transaction, state) in [(4, 2), (5, 3), (10, 3), (11, 0), (12, 1), (13, 2), (20, 3)] {
             f.state(transaction, state);
         }
-        // 0 是引擎建库时用的;21 晚于文件头中的最后一个。
-        f.data(8, 128, &[(0, 0), (5, 0), (10, 0), (11, 0), (12, 0), (13, 0), (20, 0), (21, 0)]);
-        assert_eq!(f.counts(), (5, 3));
+        // 0 是引擎建库时用的。
+        f.data(8, 128, &[(0, 0), (5, 0), (10, 0), (11, 0), (12, 0), (13, 0), (20, 0)]);
+        assert_eq!((f.counts(), f.census().unknown), ((4, 3), Counts::new()));
         // 早于最早的未了结事务的,同样要看它的状态。
         f.data(8, 128, &[(3, 0), (4, 0), (5, 0)]);
         assert_eq!(f.counts(), (1, 2));
@@ -955,9 +1144,11 @@ pub(crate) mod tests {
         f.state(PER_TIP + 3, 3);
         f.data(8, 128, &[(PER_TIP + 3, 0), (PER_TIP + 4, 0)]);
         assert_eq!(f.counts(), (1, 1));
-        // 第二页读不出来:只要还有别的能读,其中的事务就当作已提交。
+        assert!(!f.census().states_damaged);
+        // 第二页读不出来:其中的事务有没有提交,无法判断。
         f.page(5)[0] = 0;
-        assert_eq!(f.counts(), (2, 0));
+        assert_eq!((f.counts(), f.census().unknown), ((0, 0), [(128, 2)].into()));
+        assert!(f.census().states_damaged);
         // 一页都读不出来:做不了判断,不能把正常的库说成有丢失。
         f.page(4)[0] = 0;
         let c = f.census();
@@ -1015,6 +1206,72 @@ pub(crate) mod tests {
         assert_eq!(unlinked(&f), 3);
     }
 
+    /// 文件头说事务都结束了,事务页中却没有:这一页是旧的内容。其中没有结束的都无法判断,有结果的仍然可信。
+    #[test]
+    fn unfinished_entries_of_an_old_page_are_not_believed() {
+        let mut f = Fake::new(20, 10);
+        for (transaction, state) in [(1, 3), (2, 3), (3, 3), (4, 2), (5, 3)] {
+            f.state(transaction, state);
+        }
+        f.data(8, 128, &[(4, 0), (5, 0), (6, 0), (15, 0)]);
+        f.header(0, 6);
+        assert_eq!((f.counts(), f.census().unknown, f.census().states_damaged), ((1, 3), Counts::new(), false));
+        f.header(0, 9);
+        assert_eq!((f.counts(), f.census().unknown, f.census().states_damaged), ((1, 1), [(128, 2)].into(), true));
+    }
+
+    /// 引擎能找到的记录,早于文件头中某个编号时不看状态。引擎找不到的不能这样判断。
+    #[test]
+    fn listed_rows_older_than_the_header_says_are_live() {
+        let mut f = Fake::new(20, 10);
+        f.state(15, 3);
+        f.data(8, 128, &[(5, 0), (15, 0), (16, 0)]);
+        // 第一个事务页读不出来,还有第二个。
+        f.claim(5, RDB_PAGES, PAGE_TYPE_TIP, 1);
+        f.page(4)[0] = 0;
+        f.header(10, 10);
+        f.pointer(7, 128, &[8]);
+        let counts = |f: &Fake| { let c = f.census(); (c.live.get(&128).copied().unwrap_or(0), c.unknown.get(&128).copied().unwrap_or(0)) };
+        assert_eq!(counts(&f), (1, 2));
+        f.pointer(7, 128, &[]);
+        assert_eq!(counts(&f), (0, 3));
+    }
+
+    /// 修改、删除有没有提交无法判断时,这条记录也算无法判断。
+    #[test]
+    fn unknown_changes_are_unknown() {
+        let mut f = Fake::new(20, 10);
+        f.state(5, 3);
+        f.data(8, 128, &[(21, 0), (21, 1), (11, 0), (5, 0)]);
+        f.data(9, 128, &[(5, 2), (5, 2), (21, 2)]);
+        (0..3).for_each(|n| f.back(8, n, 9, n as u16));
+        assert_eq!((f.counts(), f.census().unknown), ((1, 0), [(128, 3)].into()));
+    }
+
+    /// 编号比文件头中最后一个更大的事务,说明文件头是旧的。
+    #[test]
+    fn an_old_header_is_noticed_and_renewed() {
+        let mut f = Fake::new(20, 10);
+        f.state(5, 3);
+        f.data(8, 128, &[(20, 0), (5, 0)]);
+        assert_eq!(f.census().newest, 0);
+        let mut copy = Cursor::new(f.0.clone());
+        renew_header(&mut copy, &f.census()).unwrap();
+        assert!(copy.into_inner() == f.0);
+        // 只在事务页中;在记录中,包括旧版本和系统表;事务页范围之外的是乱码。
+        f.state(27, 3);
+        assert_eq!(f.census().newest, 27);
+        f.data(8, 128, &[(31, 0), (5, 0), (PER_TIP * 2, 0)]);
+        assert_eq!(f.census().newest, 31);
+        f.data(9, 6, &[(40, 2)]);
+        assert_eq!(f.census().newest, 40);
+        assert_eq!((f.counts(), f.census().unknown), ((1, 0), [(128, 2)].into()));
+        let mut copy = Cursor::new(f.0.clone());
+        renew_header(&mut copy, &f.census()).unwrap();
+        f.0 = copy.into_inner();
+        assert_eq!((long(f.page(0), HDR_LAST), f.census().newest), (40, 0));
+    }
+
     /// 找不到旧版本,不能当作从来没有过这条记录。
     #[test]
     fn broken_chains_count_as_live() {
@@ -1061,14 +1318,15 @@ pub(crate) mod tests {
         // `RDB$FILES` 中读不懂的记录当作影子文件。
         f.data(9, 10, &[(5, 32)]);
         assert!(count(&f).shadow);
-        // 没有事务状态时,一切都当作已提交。
-        assert!(View::blind(PS as u16).committed(7));
+        // 没有事务状态时,什么都无法判断。
+        assert_eq!(View::blind(PS as u16).state(7), State::Unknown);
     }
 
     #[test]
     fn view_survives_saving() {
         let mut f = Fake::new(PER_TIP + 20, 10);
         f.state(11, 3);
+        f.header(3, 9);
         let view = View::read(&mut Cursor::new(&f.0), PS as u16).unwrap();
         assert_eq!(view.tips.len(), 2);
         let mut saved = Vec::new();

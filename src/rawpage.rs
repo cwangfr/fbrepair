@@ -17,9 +17,10 @@ pub(crate) const RECORD_HEADER_LEN: usize = 13;
 ///
 /// deleted(1)不在其中:删除它的事务可能没有提交(程序崩溃、断电),那么这一行仍然有效。
 /// 真正删除了的,引擎按 DB_KEY 查询时会说没有这一行。
-pub(crate) const NOT_PRIMARY: u16 = OLD_VERSION | 4 | BLOB;
+pub(crate) const NOT_PRIMARY: u16 = OLD_VERSION | FRAGMENT | BLOB;
 /// chain:一条记录的旧版本。
 const OLD_VERSION: u16 = 2;
+pub(crate) const FRAGMENT: u16 = 4;
 pub(crate) const BLOB: u16 = 16;
 /// DB_KEY 用 40 位保存“记录号 + 1”。
 const MAX_RECORD_NO: u64 = (1 << 40) - 2;

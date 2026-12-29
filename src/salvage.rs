@@ -6,6 +6,7 @@
 //! 只能用于没有经过修补的副本:修补会删掉读不懂的记录。
 
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -67,6 +68,10 @@ pub struct TableSalvage {
     pub absent: u64,
     /// 引擎说没有这条记录,但按文件中的内容它是有效的:引擎找不到它所在的页,或者弄错了事务的状态。
     pub hidden: u64,
+    /// 引擎没有给出这条记录,而从文件中看不出它有没有提交过。不算丢失。
+    pub unknown: u64,
+    /// `unknown` 中有多少条是引擎报错或崩溃的。
+    pub unknown_unreadable: u64,
     /// 新库不接受,写进了 rejected.csv。
     pub rejected: u64,
     /// 读不出来、改成空值的 BLOB。
@@ -78,6 +83,23 @@ pub struct TableSalvage {
     /// 放进了新库、但有数组或 BLOB 留空的记录数。
     pub incomplete: u64,
     pub gave_up: bool,
+}
+
+impl TableSalvage {
+    /// 引擎读这条记录时报错或崩溃。
+    fn failed(&mut self, kept: Kept) {
+        self.unknown_unreadable += u64::from(kept == Kept::Unknown);
+        self.skip(kept);
+    }
+
+    /// 一条没有得到的记录。
+    fn skip(&mut self, kept: Kept) {
+        *match kept {
+            Kept::Live => &mut self.unreadable,
+            Kept::Unknown => &mut self.unknown,
+            Kept::Gone => &mut self.absent,
+        } += 1;
+    }
 }
 
 /// 逐表抢救的结果。
@@ -117,6 +139,7 @@ impl Salvage {
                 }
             };
             add(t.unreadable, "条记录读不出来");
+            add(t.unknown_unreadable, "条记录读不出来,也无法判断是否保存过");
             add(t.hidden, "条记录还在文件中,但因损坏找不到,没有救回");
             add(t.rejected, &format!("条记录不符合表的规则,没有放进新库,另存在工作目录的 {REJECTED} 中(很长的内容只保留开头)"));
             add(t.blobs_lost, "处长文本或图片读不出来,已留空");
@@ -196,7 +219,7 @@ impl Progress {
     #[cfg(feature = "test-hooks")]
     fn handled(&self) -> u64 {
         let c = &self.counts;
-        c.copied + c.unreadable + c.absent + c.hidden + c.rejected
+        c.copied + c.unreadable + c.absent + c.hidden + c.unknown + c.rejected
     }
 }
 
@@ -474,10 +497,10 @@ impl<'d> Copier<'d> {
         if let Some(statements) = statements {
             let mut pages = index.records(p.relation, p.last)?;
             'pages: while let Some(records) = pages.next()? {
-                for (n, &(record, live)) in records.iter().enumerate() {
+                for (n, &(record, kept)) in records.iter().enumerate() {
                     let how = bad.filter(|b| b.record == Some(record)).map(|b| b.how);
                     if how == Some(How::SkipPage) {
-                        p.counts.unreadable += (records.len() - n) as u64;
+                        records[n..].iter().for_each(|r| p.counts.skip(r.1));
                         p.last = records.last().map(|r| r.0);
                         p.skipped_pages += 1;
                         self.commit(i, p)?;
@@ -495,9 +518,9 @@ impl<'d> Copier<'d> {
                         crash_hook("read", &p.counts.table, p.handled() + 1);
                     }
                     if how == Some(How::Skip) {
-                        p.counts.unreadable += 1;
+                        p.counts.failed(kept);
                     } else {
-                        self.record(i, p, statements, (record, live), how == Some(How::NoBlobs))?;
+                        self.record(i, p, statements, (record, kept), how == Some(How::NoBlobs))?;
                     }
                     p.last = Some(record);
                     #[cfg(feature = "test-hooks")]
@@ -521,7 +544,7 @@ impl<'d> Copier<'d> {
         if abandon {
             let mut pages = index.records(p.relation, p.last)?;
             while let Some(records) = pages.next()? {
-                p.counts.unreadable += records.len() as u64;
+                records.iter().for_each(|r| p.counts.skip(r.1));
                 p.last = records.last().map(|r| r.0);
             }
             p.counts.gave_up = true;
@@ -578,13 +601,13 @@ impl<'d> Copier<'d> {
     }
 
     /// 复制一条记录,计入相应的个数。返回错误表示新库不能再写,逐表抢救只能中止。
-    /// `live` 表示按文件中的内容它是有效的。
+    /// `kept` 是文件中的内容说明了什么。
     fn record(
         &mut self,
         i: usize,
         p: &mut Progress,
         s: &mut Statements,
-        (record, live): (u64, bool),
+        (record, kept): (u64, Kept),
         no_blobs: bool,
     ) -> Result<(), FbError> {
         let key = Value::Bytes(db_key(p.relation, record).to_vec());
@@ -594,12 +617,15 @@ impl<'d> Copier<'d> {
         let row = match row {
             Ok(Some(row)) => row,
             Ok(None) => {
-                *(if live { &mut p.counts.hidden } else { &mut p.counts.absent }) += 1;
+                match kept {
+                    Kept::Live => p.counts.hidden += 1,
+                    _ => p.counts.skip(kept),
+                }
                 return Ok(());
             }
             Err(e) => {
                 self.source_error(&p.counts.table, Some(record), &e);
-                p.counts.unreadable += 1;
+                p.counts.failed(kept);
                 return Ok(());
             }
         };
@@ -846,13 +872,45 @@ fn time(n: i64) -> String {
     format!("{:02}:{:02}:{:02}{part}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// 每个数据页在 level3.idx 中占 11 字节:表号、序号、页号、是否已经释放。
+/// 每个数据页在 level3.idx 中占 11 字节:表号、序号、页号、[`Page`]。
 const ENTRY: usize = 11;
+
+/// 一个数据页的情况。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    /// 没有登记在表的目录中,引擎找不到。
+    Loose,
+    /// 已经释放。
+    Released,
+    /// 正确登记了。
+    Listed,
+}
+
+/// 从文件中看,一条记录怎么样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kept {
+    /// 已经删除,或者没有提交。
+    Gone,
+    /// 不知道有没有提交。
+    Unknown,
+    /// 有效。
+    Live,
+}
+
+impl From<Fate> for Kept {
+    fn from(fate: Fate) -> Kept {
+        match fate {
+            _ if fate.is_live() => Kept::Live,
+            Fate::Unknown => Kept::Unknown,
+            _ => Kept::Gone,
+        }
+    }
+}
 
 /// 扫描一次文件,把数据页的清单和各事务的状态存下来。之后每次续跑都读它,不再扫描。
 /// 必须在引擎第一次打开 `work` 之前、改正指针页之后进行。
 ///
-/// 返回 false 表示内存不足,没有存各事务的状态:引擎找不到的记录会全部算作丢失。
+/// 返回 false 表示内存不足,没有存各事务的状态:引擎找不到的记录都无法判断有没有提交过。
 pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: &Path) -> io::Result<bool> {
     let view = match View::read(work, page_size) {
         Err(e) if e.kind() == io::ErrorKind::OutOfMemory => None,
@@ -868,7 +926,12 @@ pub(crate) fn write_index(work: &mut (impl Read + Seek), page_size: u16, index: 
         out.write_all(&p.relation.to_le_bytes())?;
         out.write_all(&p.sequence.to_le_bytes())?;
         out.write_all(&p.page.to_le_bytes())?;
-        out.write_all(&[names.released(p.relation, p.page).into()])?;
+        let page = match () {
+            _ if names.of(p.page).any(|s| s == p.into()) => Page::Listed,
+            _ if names.released(p.relation, p.page) => Page::Released,
+            _ => Page::Loose,
+        };
+        out.write_all(&[page as u8])?;
     }
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(known)
@@ -908,8 +971,7 @@ impl Index {
         Ok(index)
     }
 
-    /// 下一项,以及这一页是否已经释放。
-    fn read(&mut self) -> io::Result<(PageRef, bool)> {
+    fn read(&mut self) -> io::Result<(PageRef, Page)> {
         let mut b = [0; ENTRY];
         self.list.read_exact(&mut b)?;
         let page = PageRef {
@@ -917,7 +979,8 @@ impl Index {
             sequence: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),
             page: u32::from_le_bytes([b[6], b[7], b[8], b[9]]),
         };
-        Ok((page, b[10] != 0))
+        let kind = [Page::Loose, Page::Released, Page::Listed].into_iter().find(|&p| p as u8 == b[10]);
+        Ok((page, kind.unwrap_or(Page::Loose)))
     }
 
     /// 各表的数据页数,以及其中已经释放的。
@@ -925,10 +988,10 @@ impl Index {
         self.list.seek(SeekFrom::Start(self.start))?;
         let mut found = BTreeMap::new();
         for _ in 0..self.ranges.values().map(|r| r.1).sum() {
-            let (page, released) = self.read()?;
+            let (page, kind) = self.read()?;
             let counts: &mut (u64, u64) = found.entry(page.relation).or_default();
             counts.0 += 1;
-            counts.1 += u64::from(released);
+            counts.1 += u64::from(kind == Page::Released);
         }
         Ok(found)
     }
@@ -946,16 +1009,16 @@ struct Records<'a> {
     /// 还没有读的项数。
     left: u64,
     /// 已经读出、属于下一个序号的一项。
-    ahead: Option<(PageRef, bool)>,
+    ahead: Option<(PageRef, Page)>,
     after: Option<u64>,
 }
 
 impl Records<'_> {
-    /// 下一个有候选记录的页,记录号升序,并说明按文件中的内容是否有效。
+    /// 下一个有候选记录的页,记录号升序,并说明按文件中的内容怎么样。
     /// 序号相同的页(其中有废弃的旧页)合在一起,同一条记录只处理一次。
-    fn next(&mut self) -> io::Result<Option<Vec<(u64, bool)>>> {
+    fn next(&mut self) -> io::Result<Option<Vec<(u64, Kept)>>> {
         let page_size = self.index.page_size;
-        let mut found: Vec<(u64, bool)> = Vec::new();
+        let mut found: Vec<(u64, Kept)> = Vec::new();
         let mut olds = Vec::new();
         let mut sequence = None;
         loop {
@@ -967,7 +1030,7 @@ impl Records<'_> {
                 }
                 None => break,
             };
-            let (at, released) = entry;
+            let (at, kind) = entry;
             if sequence != Some(at.sequence) && !found.is_empty() {
                 self.ahead = Some(entry);
                 break;
@@ -980,20 +1043,20 @@ impl Records<'_> {
             let mut page = vec![0; page_size.into()];
             self.index.work.seek(SeekFrom::Start(u64::from(at.page) * u64::from(page_size)))?;
             self.index.work.read_exact(&mut page)?;
-            let after = self.after;
-            self.index.view.records_on(&page, at.relation, released, |record, fate| {
+            let (after, listed) = (self.after, kind == Page::Listed);
+            self.index.view.records_on(&page, at.relation, kind == Page::Released, listed, |record, fate| {
                 if after.map_or(true, |a| record > a) {
                     if let Fate::Older(page, line) = fate {
-                        olds.push(Older { page, line, relation: at.relation, from: found.len() as u32 });
+                        olds.push(Older { page, line, relation: at.relation, listed, from: found.len() as u32 });
                     }
-                    found.push((record, fate.is_live()));
+                    found.push((record, fate.into()));
                 }
             });
         }
         let Index { view, work, .. } = &mut *self.index;
-        view.resolve(work, &mut olds, |old, fate, _| found[old.from as usize].1 = fate.is_live())?;
+        view.resolve(work, &mut olds, |old, fate, _| found[old.from as usize].1 = fate.into())?;
         // 同一条记录在几页上都有时,有一处有效就算有效。
-        found.sort_unstable_by_key(|&(record, live)| (record, !live));
+        found.sort_unstable_by_key(|&(record, kept)| (record, Reverse(kept)));
         found.dedup_by_key(|r| r.0);
         Ok((!found.is_empty()).then_some(found))
     }

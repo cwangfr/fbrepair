@@ -20,7 +20,9 @@ use std::{
 use common::{
     corrupt::{damage_directory, endless_loop, hide_data_page, inflict, Damage, Raw},
     fixture::{self, build, directories, tables, FixtureOpts},
-    engine, open, Dir,
+    engine, open,
+    states::{small_cache, states, FILL},
+    Dir,
 };
 use fbrepair::{
     census::census,
@@ -73,16 +75,6 @@ fn put(path: &Path, raw: &Raw, page: u32, content: &[u8]) {
     let mut bytes = fs::read(path).unwrap();
     let at = page as usize * raw.page_size;
     bytes[at..at + raw.page_size].copy_from_slice(content);
-    fs::write(path, bytes).unwrap();
-}
-
-const FILL: &str = "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 20000) DO BEGIN \
-                    INSERT INTO T VALUES (:I, LPAD('', 40, 'abcdefg')); I = I + 1; END END";
-
-/// 引擎的缓存改小:没有提交的内容有许多会先写进文件,与大量写入时相同。
-fn small_cache(path: &Path) {
-    let mut bytes = fs::read(path).unwrap();
-    bytes[68..72].copy_from_slice(&60u32.to_le_bytes());
     fs::write(path, bytes).unwrap();
 }
 
@@ -275,6 +267,7 @@ fn make(kind: &str, dir: &Path) {
         "masked_part" | "masked_all" | "masked_delete" | "masked_later" => return masked(kind, dir),
         "killed_insert" | "killed_pointer" => return killed_insert(kind, dir),
         _ if kind.starts_with("dir_") => return directory(kind, dir),
+        _ if kind.starts_with("state_") => return states(kind, dir),
         "rich1" => return fixture::rich(1, dir),
         "rich3" => return fixture::rich(3, dir),
         _ => {}
@@ -392,6 +385,14 @@ fn make(kind: &str, dir: &Path) {
         }
         "loop" => return endless_loop(&path, "ORDERS"),
         "hidden_page" => return println!("HIDDEN {}", hide_data_page(&path, "ORDERS")),
+        "pointer_and_data" => {
+            let db = open(text);
+            let id = tables(&db).into_iter().find(|t| t.name == "ORDERS").unwrap().id;
+            db.close().unwrap();
+            let raw = Raw::read(&path);
+            damage_directory(&path, id, id, "zeroed0");
+            return put(&path, &raw, raw.middle_data_page(id), &vec![0; raw.page_size]);
+        }
         "hidden_and_pointer" => {
             println!("HIDDEN {}", hide_data_page(&path, "CUSTOMERS"));
             Damage::PointerPageZeroed
@@ -486,6 +487,8 @@ struct Run {
     repeated: usize,
     /// 修复后多出来的行:内容变了,或者重复。
     extra: usize,
+    /// 各表丢失或改变的行数。
+    tables: BTreeMap<String, usize>,
 }
 
 fn repair(dir: &Dir, name: &str) -> Run {
@@ -519,10 +522,30 @@ fn repair(dir: &Dir, name: &str) -> Run {
     };
     let (lost, extra) = (backup.map(|_| sum("ROWS ")), sum("EXTRA "));
     println!("丢失或改变的行: {lost:?},多出来的行: {extra}");
-    Run { code, text, lost, log, elapsed, hidden: 0, repeated: 0, extra }
+    let each = compared.lines().filter_map(|l| l.split_once("ROWS ")?.1.rsplit_once(' '));
+    let tables = each.map(|(t, n)| (t.to_owned(), n.parse().unwrap())).collect();
+    Run { code, text, lost, log, elapsed, hidden: 0, repeated: 0, extra, tables }
 }
 
 fn case(kind: &str, status: &str, mentions: &[&str]) -> Run {
+    let run = make_and_repair(kind, status);
+    let code = match status {
+        "Healthy" | "Fixed" => 0,
+        "Partial" => 1,
+        _ => 2,
+    };
+    assert!(run.code == code && run.text.contains(status), "应为 {status}\n{}\n{}", run.text, run.log);
+    for text in mentions {
+        assert!(run.text.contains(text), "没有提到 {text}\n{}", run.text);
+    }
+    if status == "Fixed" {
+        assert_eq!(run.lost, Some(0));
+    }
+    run
+}
+
+/// `status` 只用来决定要不要检查重建目录时没有改动。
+fn make_and_repair(kind: &str, status: &str) -> Run {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = Dir::new(&format!("flow-{kind}"));
     let made = child(kind, &dir.0);
@@ -542,18 +565,6 @@ fn case(kind: &str, status: &str, mentions: &[&str]) -> Run {
     assert!(fs::read(dir.0.join("DATA.SHD")).ok() == shadow, "影子文件被改动");
     let number = |label: &str| made.lines().find_map(|l| l.split_once(label)).map_or(0, |l| l.1.parse().unwrap());
     (run.hidden, run.repeated) = (number("HIDDEN "), number("REPEATED "));
-    let code = match status {
-        "Healthy" | "Fixed" => 0,
-        "Partial" => 1,
-        _ => 2,
-    };
-    assert!(run.code == code && run.text.contains(status), "应为 {status}\n{}\n{}", run.text, run.log);
-    for text in mentions {
-        assert!(run.text.contains(text), "没有提到 {text}\n{}", run.text);
-    }
-    if status == "Fixed" {
-        assert_eq!(run.lost, Some(0));
-    }
     run
 }
 
@@ -583,16 +594,19 @@ fn truncated_file_keeps_the_rest() {
 }
 
 const FOUND: &str = "目录损坏,已重建,记录已找回";
+/// 重建了整个指针页时,不知道有没有别的数据页也损坏了。
+const REBUILT: &str = "目录损坏,已重建,文件中还能找到的记录都已救回;如果还有数据页损坏,其中的记录无法计数";
 
 /// 全部找回,没有一条重复,而且说明了 `tables` 中各表的目录损坏过。
 fn whole(kind: &str, tables: &[&str], others: usize) -> Run {
     let run = case(kind, "Partial", &["逐表抢救", &format!("记录数一致的表:{others} 个")]);
     assert_eq!((run.lost, run.extra), (Some(0), 0), "{kind}\n{}\n{}", run.text, run.log);
     for table in tables {
-        let line = run.text.lines().find(|l| l.starts_with(&format!("表 {table}:")));
-        assert!(line.is_some_and(|l| l.contains(FOUND)), "{table}\n{}", run.text);
+        // 引擎读得出来,说明指针页都在。
+        let line = run.line(table);
+        assert!(line.contains(if line.contains("引擎读不出来") { REBUILT } else { FOUND }), "{table}\n{}", run.text);
     }
-    assert_eq!(run.text.matches(FOUND).count(), tables.len(), "{}", run.text);
+    assert_eq!(run.text.matches("目录损坏,已重建").count(), tables.len(), "{}", run.text);
     for loss in ["至少少", "条记录读不出来", "可能有丢失", "仍有丢失", "没有重建", "有重复的记录"] {
         assert!(!run.text.contains(loss), "{loss}\n{}", run.text);
     }
@@ -649,15 +663,11 @@ fn rows_with_unfinished_changes_keep_their_committed_content() {
     }
 }
 
-/// 文件头没有写完:引擎认为较新的记录都没有提交。
+/// 文件头是较早时的内容:引擎认为较新的记录都没有提交,还会把用过的编号再用一次。改正之后,已提交的全部读得出来。
 #[test]
-fn rows_hidden_by_an_old_header_are_reported() {
-    let run = case("old_header", "Partial", &["表 ENTRIES:引擎读出 ", "记录数一致的表:5 个"]);
-    let lost = run.lost.unwrap();
-    // 引擎每次打开都用掉几个事务编号,所以修复后比诊断时多读出几条。
-    let expected = format!("条在文件中却找不到;修复后 {} 条,至少少 {lost} 条", 500 - lost);
-    assert!(lost > 100 && run.text.contains(&expected), "{lost}\n{}", run.text);
-    assert!(!run.text.contains("没有发现读不出来"), "{}", run.text);
+fn rows_hidden_by_an_old_header_are_found_again() {
+    let run = case("old_header", "Partial", &["文件头是较早时的内容", "记录数一致的表:6 个"]);
+    assert_eq!((run.lost, run.extra), (Some(0), 0), "{}", run.text);
 }
 
 /// 没有提交的修改和删除不能掩盖引擎找不到的记录。找回来的是修改之前的内容。
@@ -831,7 +841,7 @@ fn shadow_files_are_never_touched() {
 /// 引擎陷入死循环时按没有读写来判断,不会一直等下去。
 #[test]
 fn endless_loop_is_stopped() {
-    let run = case("loop", "Partial", &["表 ORDERS"]);
+    let run = case("loop", "Partial", &["可能有丢失;另有 1 条记录或修改无法判断是否保存过"]);
     assert!(run.lost.unwrap() <= 1, "{:?}", run.lost);
     assert!(run.elapsed < Duration::from_secs(60), "{:?}", run.elapsed);
     assert!(run.log.contains("引擎停住"), "{}", run.log);
@@ -895,4 +905,132 @@ fn in_session_zero() -> bool {
     // SAFETY: session 是有效的输出变量。
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
     session == 0
+}
+
+// ---- 不知道有没有提交的内容 ----
+
+impl Run {
+    /// 报告中一张表的那一行。
+    fn line(&self, table: &str) -> &str {
+        self.text.lines().find(|l| l.starts_with(&format!("表 {table}:"))).unwrap_or_default()
+    }
+
+    /// 报告说一张表少了多少条。
+    fn fewer(&self, table: &str) -> usize {
+        let rest = self.line(table).split_once(",至少少 ").or(self.line(table).split_once(",少 "));
+        rest.map_or(0, |(_, rest)| rest.split_once(' ').unwrap().0.parse().unwrap())
+    }
+
+    /// 报告说一张表有多少条无法判断。
+    fn unknown(&self, table: &str) -> usize {
+        let count = self.line(table).split_once(UNKNOWN).and_then(|(before, _)| before.rsplit_once("另有 "));
+        count.map_or(0, |(_, n)| n.trim_end_matches(" 条记录或修改").parse().unwrap())
+    }
+}
+
+const UNKNOWN: &str = "无法判断是否保存过,没有放入新库";
+
+/// 中断的写入有 20000 条,其中许多页留在文件中没有登记。无论怎样损坏,没有提交过的一条也不能回来。
+#[test]
+fn unsaved_rows_never_come_back() {
+    for page_size in [4096, 8192] {
+        // 最早的事务页清零:引擎不需要它,直接备份就是对的。
+        let run = case(&format!("state_zero0_{page_size}_insert"), "Partial", &["记录数一致的表:2 个"]);
+        assert_eq!((run.lost, run.extra), (Some(0), 0), "{}", run.text);
+        assert!(run.line("T").starts_with("表 T:原有 900 条,修复后 900 条;另有 ") && run.unknown("T") > 5000, "{}", run.text);
+        assert!(!run.text.contains("逐表抢救") && !run.text.contains("找不到"), "{}", run.text);
+
+        // T 的指针页也清零:哪些页属于它,已经无法判断。
+        let run = case(&format!("state_zero0_{page_size}_insert_pointer"), "Partial", &["记录数一致的表:2 个"]);
+        assert_eq!((run.extra, run.lost), (0, Some(run.tables["T"])), "{}", run.text);
+        assert!(run.unknown("T") > 5000 + run.tables["T"], "{}", run.text);
+
+        // 文件头中最后的编号小了一:引擎会再次使用中断的那个编号,那些记录就变成已提交的了。
+        let run = case(&format!("state_head1_{page_size}_insert"), "Partial", &["记录数一致的表:2 个", "文件头"]);
+        assert_eq!((run.lost, run.extra), (Some(0), 0), "{}", run.text);
+        assert!(run.line("T").starts_with("表 T:原有 800 条,修复后 800 条;另有 ") && run.unknown("T") > 5000, "{}", run.text);
+        assert!(!run.text.contains("逐表抢救") && !run.text.contains("找不到"), "{}", run.text);
+    }
+}
+
+/// 没有提交过的内容不会回来;少了记录一定说明;别的表不受影响,除非引擎自己就读不出来。
+fn states_are_respected(what: &str, page_size: u16) {
+    for change in ["insert", "update", "delete"] {
+        for pointer in ["", "_pointer"] {
+            let kind = format!("state_{what}_{page_size}_{change}{pointer}");
+            let run = make_and_repair(&kind, "");
+            // 引擎正在使用的事务页清零时,它什么也读不出来。
+            if run.code == 2 {
+                assert!(what == "zero2" && run.text.contains("修复失败"), "{kind}\n{}", run.text);
+                continue;
+            }
+            assert_eq!(run.extra, 0, "{kind}\n{}", run.text);
+            assert!(run.code == 1, "{kind} 不能说没有损坏\n{}", run.text);
+            for (table, &lost) in &run.tables {
+                let line = run.line(table);
+                let told = run.unknown(table) + run.fewer(table) >= lost;
+                assert!(told, "{kind}: 表 {table} 少了 {lost} 条\n{}\n{}", run.text, run.log);
+                assert!(run.unknown(table) == 0 || !line.contains("已找回"), "{kind}\n{}", run.text);
+                // 目录完好的表,引擎能读出的一条也不能少。
+                assert!(table == "T" || line.is_empty() || line.contains(UNKNOWN), "{kind}\n{}", run.text);
+            }
+            println!("矩阵 {kind}: 少了 {:?},无法判断 T {} B {}", run.tables, run.unknown("T"), run.unknown("B"));
+        }
+    }
+}
+
+#[test]
+fn oldest_transaction_page_is_unreadable() {
+    states_are_respected("zero0", 4096);
+}
+
+#[test]
+fn middle_transaction_page_is_unreadable() {
+    states_are_respected("zero1", 4096);
+}
+
+#[test]
+fn last_transaction_page_is_unreadable() {
+    states_are_respected("zero2", 4096);
+}
+
+/// 表 B 的目录完好,不能因为重建 T 的目录而少了记录。
+#[test]
+fn oldest_transaction_page_is_old() {
+    states_are_respected("old0", 4096);
+}
+
+#[test]
+fn middle_transaction_page_is_old() {
+    states_are_respected("old1", 4096);
+}
+
+#[test]
+fn last_transaction_page_is_old() {
+    states_are_respected("old2", 4096);
+}
+
+#[test]
+fn header_is_a_little_old() {
+    states_are_respected("head1", 4096);
+}
+
+#[test]
+fn header_is_very_old() {
+    states_are_respected("head80", 4096);
+}
+
+#[test]
+#[ignore = "要运行很久"]
+fn transaction_damage_at_8192() {
+    let what = env::var("FBREPAIR_STATE").unwrap_or("zero0,zero1,zero2,old0,old1,old2,head1,head80".into());
+    what.split(',').for_each(|what| states_are_respected(what, 8192));
+}
+
+/// 相邻的页常常一起损坏:指针页和一个数据页。那一页上有多少条记录,已经没有办法知道。
+#[test]
+fn rows_on_a_lost_data_page_are_not_called_recovered() {
+    let run = case("pointer_and_data", "Partial", &["其中的记录无法计数"]);
+    assert!(run.lost.unwrap() > 0 && run.extra <= 1, "{}", run.text);
+    assert!(!run.text.contains("已找回") && run.line("ORDERS").contains("引擎读不出来,文件中至少有"), "{}", run.text);
 }

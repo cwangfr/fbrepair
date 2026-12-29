@@ -3,6 +3,7 @@
 
 pub mod corrupt;
 pub mod fixture;
+pub mod states;
 
 use std::{env, fs, path::PathBuf, process, sync::OnceLock};
 

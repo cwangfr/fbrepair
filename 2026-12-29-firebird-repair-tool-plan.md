@@ -420,7 +420,7 @@ pub struct Salvage { pub tables:Vec<TableSalvage>, pub generators_guessed:Vec<St
 **Interfaces:** Consumes: `census` 中的事务状态、已释放页和未登记页的判断,`rawpage` 的页解析。Produces:
 ```rust
 // pointer.rs,不经过引擎,可在 Linux 编译和测试
-pub struct Rebuilt { pub relation:u16, pub pages:u32, pub slots:u32 }   // 重建的指针页数、改正的登记项数
+pub struct Rebuilt { pub relation:u16, pub pages:u32, pub slots:u32, pub left:u32, pub gaps:u32 }   // 重建的指针页数、改正的登记项数、留空的位置、找不到数据页的位置
 pub struct Skipped { pub relation:u16, pub reason:String }
 pub fn rebuild(f:&mut (impl Read+Write+Seek), census:&Census) -> io::Result<(Vec<Rebuilt>, Vec<Skipped>)>;
 ```
@@ -434,10 +434,12 @@ pub fn rebuild(f:&mut (impl Read+Write+Seek), census:&Census) -> io::Result<(Vec
 - [ ] **Step 2:** 只在级别 3 的副本上进行,在引擎打开副本之前;只处理用户表。每张表的指针页取自 `RDB$PAGES`(直接解析页面)和 `ppg_next` 链。应有的登记项由数据页自己的 `(relation, sequence)` 得出。
   - 登记项为空、指向的页不属于这张表或序号不符:有对应的数据页时改正,没有则清空。
   - 不登记已释放的页;未登记且没有有效记录或 BLOB 的页不处理(被中断的插入会留下这种页)。
-  - 两个数据页有相同的 `(relation, sequence)`:保留指针页已正确登记的那个;都没有登记时不猜测,放弃这张表并写入报告。
+  - 两个数据页有相同的 `(relation, sequence)`:保留指针页已正确登记的那个;内容完全相同时用哪一个都行;否则不猜测,只把这个位置留空并写入报告,其余的照样重建。
+  - 记录的状态有三种:已提交、未提交、无法判断(事务页读不出来或是旧的内容,或编号大于文件头中最后一个而事务页没有结果)。含有无法判断的记录的页不登记,这些记录单独计数,不算找回也不算丢失,也不参与各级别的比较。
+  - 登记的页中有早于文件头 @28、又已撤销的记录时要减小 @28;但完好的表中也有这样的记录时,说明事务页不可信,不能减小,这些页不登记。编号大于文件头中最后一个(@36)时,先在副本中改正它,否则引擎会再次使用那些编号。
   - `RDB$PAGES` 中找不到该表的指针页、指针页的位置无法确定时,放弃这张表并写入报告。
 - [ ] **Step 3:** 诊断时统计每张表被重复登记的数据页上的有效记录数。引擎会把这些记录读两次,所以比较级别 1、2、3 的结果时先减去它们,并在报告中写明采用的新库是否含有重复记录。
-- [ ] **Step 4:** 报告:重建后全部找回的表写"目录损坏,已重建,记录已找回";诊断的条数改写为"引擎读出 N 条,另有至少 H 条在文件中却找不到",重复登记时也不会写错。结果仍最高 🟡。
+- [ ] **Step 4:** 报告:只改正了登记项、并且全部找回的表写"目录损坏,已重建,记录已找回";重建了整个指针页的,说明损坏的数据页上的记录无法计数;诊断的条数改写为"引擎读出 N 条,另有至少 H 条在文件中却找不到",重复登记时也不会写错。结果仍最高 🟡。
 - [ ] **Step 5:** `repair_flow` 的 `pointer`、`hidden_page`、`hidden_and_pointer` 样本一行不少;其他样本的丢失数不多于现在。Expected: 全部 PASS。Commit。
 
 ### Task 11: 校验与结果判定

@@ -43,16 +43,16 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    census::{census, Census},
+    census::{census, renew_header, Census},
     fb::{
         consts::*,
         db::{attach, create, sweep, AttachOpts, Db, ErrCounts, Value},
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
-    pointer::rebuild,
+    pointer::{rebuild, Rebuilt},
     runtime::{cleanup_stale, wide, Runtime},
-    salvage::{salvage, write_index, Salvage, REJECTED},
+    salvage::{salvage, write_index, Salvage, TableSalvage, REJECTED},
 };
 
 /// 子进程既没有输出,也没有占用处理器或读写文件,超过这个时间就认为已经停住。
@@ -544,6 +544,8 @@ struct Snapshot {
     live: BTreeMap<String, i64>,
     /// 其中没有登记在表的目录中、引擎一定找不到的。
     unlinked: BTreeMap<String, i64>,
+    /// 只用于原库。不知道有没有提交过的记录数,不算丢失。没有时不在其中。
+    unknown: BTreeMap<String, i64>,
     /// `rows` 中重复读出的,或者从别的表读出的。没有时不在其中。
     repeated: BTreeMap<String, i64>,
     /// 只用于原库。目录(指针页)损坏的表。
@@ -592,7 +594,7 @@ struct Candidate {
 /// 逐表抢救之前改正目录(指针页)的结果。
 #[derive(Default)]
 struct Directories {
-    rebuilt: BTreeSet<String>,
+    rebuilt: BTreeMap<String, Rebuilt>,
     /// 无法改正的表,以及原因。
     skipped: BTreeMap<String, String>,
 }
@@ -638,25 +640,62 @@ impl Candidate {
             })
     }
 
-    /// 一张表的目录已经重建,其中的记录全部找回。
-    fn found_all(&self, base: &Snapshot, table: &str) -> bool {
-        let expected = base.expected(table).or(base.live.get(table).copied());
-        let salvaged = self.salvage.as_ref().and_then(|s| s.tables.iter().find(|t| t.table == table));
-        self.directories.rebuilt.contains(table)
-            && salvaged.is_some_and(|t| t.unreadable + t.hidden + t.rejected == 0)
-            && self.snap.distinct(table).is_some_and(|m| m >= expected.unwrap_or(0))
+    /// 不知道有没有提交过、所以没有放进新库的记录数。
+    fn unknown(&self, base: &Snapshot, table: &str) -> i64 {
+        let salvaged = self.salvaged(table).map_or(0, |t| t.unknown as i64);
+        base.unknown.get(table).copied().unwrap_or(0).max(salvaged)
+    }
+
+    fn salvaged(&self, table: &str) -> Option<&TableSalvage> {
+        self.salvage.as_ref()?.tables.iter().find(|t| t.table == table)
+    }
+
+    /// 一张表的目录已经重建时,结果怎么样。
+    fn rebuilding(&self, base: &Snapshot, table: &str) -> &'static str {
+        let Some(rebuilt) = self.directories.rebuilt.get(table) else { return "" };
+        let expected = base.expected(table).or(base.live.get(table).copied()).unwrap_or(0);
+        let whole = rebuilt.left == 0
+            && self.unknown(base, table) == 0
+            && !base.blobs_lost.contains(table)
+            && self.salvaged(table).is_some_and(|t| t.unreadable + t.hidden + t.rejected + t.incomplete == 0)
+            && self.snap.distinct(table).is_some_and(|m| m >= expected);
+        match () {
+            // 指针页损坏时,旁边的数据页常常也损坏了,而且看不出来。
+            _ if !whole && rebuilt.pages > 0 => "。目录损坏,已重建,但有内容没有找回;如果还有数据页损坏,其中的记录无法计数",
+            _ if !whole => "。目录损坏,已重建,但有内容没有找回",
+            _ if rebuilt.pages > 0 => "。目录损坏,已重建,文件中还能找到的记录都已救回;如果还有数据页损坏,其中的记录无法计数",
+            _ => FOUND,
+        }
     }
 
     /// 目录损坏造成的、不体现在记录数上的问题。
     fn directory_notes(&self, base: &Snapshot) -> Vec<String> {
         let mut notes = Vec::new();
-        let left: Vec<_> = base.damaged.iter().filter(|t| !self.directories.rebuilt.contains(*t)).map(|t| {
+        let left: Vec<_> = base.damaged.iter().filter(|t| !self.directories.rebuilt.contains_key(*t)).map(|t| {
             self.directories.skipped.get(t).map_or(t.clone(), |why| format!("{t}({why})"))
         }).collect();
         if !left.is_empty() {
             notes.push(format!(
                 "以下表的目录损坏,没有重建,其中的记录、长文本和图片可能有丢失,不一定都体现在记录数上:{}。",
                 left.join("、")
+            ));
+        }
+        let list = |count: fn(&Rebuilt) -> u32| -> Vec<_> {
+            self.directories.rebuilt.iter().filter(|t| count(t.1) > 0).map(|(t, r)| format!("{t} {} 处", count(r))).collect()
+        };
+        let empty = list(|r| r.left);
+        if !empty.is_empty() {
+            notes.push(format!(
+                "以下表的目录有些位置留空了,因为分不清哪一个数据页正确,或者那一页中有无法判断是否保存过的记录;\
+                 那里的记录、长文本和图片没有救回:{}。",
+                empty.join("、")
+            ));
+        }
+        let gaps = list(|r| r.gaps);
+        if !gaps.is_empty() {
+            notes.push(format!(
+                "以下表重建的目录中有些位置找不到数据页。可能是以前删除记录后空出来的,也可能是那里的数据页已经损坏,无法区分:{}。",
+                gaps.join("、")
             ));
         }
         if !base.blobs_lost.is_empty() {
@@ -774,6 +813,8 @@ const OFFLINE: &str = "原库处于离线(停用)状态,软件可能因此打不
 const SHADOW: &str = "这个数据库带有(或曾经带有)影子文件,本工具处理不了,请联系技术人员。\n\
                       如果影子文件早已删除,技术人员可以用 gbak 备份并恢复一次,清除残留的记录。\n\
                       如果 gbak 提示找不到影子文件,先在数据库的副本上运行 gfix -kill。";
+/// 只在每一条都确实找回了时才能这样说。
+const FOUND: &str = "。目录损坏,已重建,记录已找回";
 /// 引擎日志最多抄录这么多行:损坏严重时每条坏记录都有一行。
 const LOG_LINES: usize = 5000;
 
@@ -862,12 +903,14 @@ impl Ctx<'_> {
         }
         drop(copy);
         self.note(&format!("清点文件中的记录用了 {:?}: {census:?}", started.elapsed()));
+        self.renew(&work, &census)?;
         self.online(header, &work)?;
 
         self.step("正在读取表和记录数…");
         let mut base = self.snapshot(&work)?;
         base.live = by_table(&base, &census.live);
         base.unlinked = by_table(&base, &census.unlinked);
+        base.unknown = by_table(&base, &census.unknown);
         base.repeated = by_table(&base, &census.repeated);
         base.damaged = census.directory.damaged().iter().filter_map(|&id| table_name(&base, id)).collect();
         base.blobs_lost = census.blobs_lost.iter().filter_map(|&id| table_name(&base, id)).collect();
@@ -900,6 +943,7 @@ impl Ctx<'_> {
             self.step("直接备份不完整,正在修补数据库(mend)…");
             // 从原库重新复制:前面的步骤可能已经改动了副本。
             self.copy(original, size, &work)?;
+            self.renew(&work, &census)?;
             self.online(header, &work)?;
             let mut last = u32::MAX;
             for _ in 0..3 {
@@ -966,7 +1010,8 @@ impl Ctx<'_> {
         // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
         let direct = !best.mended && best.salvage.is_none();
         let hidden: i64 = base.rows.keys().map(|t| base.hidden(t)).sum();
-        let whole = hidden == 0 && base.damaged.is_empty() && base.blobs_lost.is_empty() && best.complete(&base)
+        let states = base.unknown.is_empty() && !census.states_damaged && census.newest == 0;
+        let whole = hidden == 0 && states && base.damaged.is_empty() && base.blobs_lost.is_empty() && best.complete(&base)
             && best.failed_indexes.is_empty() && clean && direct && !system;
         let status = match errors {
             Some(e) if whole && e.total() == 0 => Status::Healthy,
@@ -986,10 +1031,11 @@ impl Ctx<'_> {
         if system {
             notes.push("数据库的内部目录(系统索引)损坏,恢复时可能漏掉部分定义,软件可能因此出错。".into());
         }
-        if hidden > 0 && base.rows.keys().any(|t| base.hidden(t) > 0 && !best.found_all(&base, t)) {
+        if hidden > 0 && base.rows.keys().any(|t| base.hidden(t) > 0 && best.rebuilding(&base, t) != FOUND) {
             notes.push("有些记录还在文件中,但因损坏已经找不到,数目见下面各表。存放在同一位置的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
         notes.extend(best.directory_notes(&base));
+        notes.extend(states_note(&census, &base));
         notes.extend(unchecked(&census));
         notes.extend(unfinished(errors, &base, &census));
         if best.mended {
@@ -1020,6 +1066,12 @@ impl Ctx<'_> {
             return Ok((status, report, None));
         }
         Ok((status, report, Some(best.path)))
+    }
+
+    /// 引擎第一次打开新的副本之前调用,见 [`renew_header`]。
+    fn renew(&mut self, work: &str, census: &Census) -> Result<(), String> {
+        let done = File::options().write(true).open(work).and_then(|mut f| renew_header(&mut f, census));
+        done.map_err(|e| format!("改正副本的文件头失败:{e}"))
     }
 
     /// 原库处于离线状态时,先让副本联机,否则引擎拒绝打开它。
@@ -1091,7 +1143,8 @@ impl Ctx<'_> {
         let file = |name: &str| dir.join(name).to_str().map(str::to_owned).ok_or("路径中有无法识别的字符".to_owned());
         let (work, new) = (file("work.fdb")?, file("level3.fdb")?);
         self.copy(original, size, &work)?;
-        // 都必须在引擎第一次打开副本之前。副本与清点时的内容完全相同。
+        self.renew(&work, census)?;
+        // 都必须在引擎第一次打开副本之前。目录与清点时完全相同。
         let started = Instant::now();
         let directories = File::options().read(true).write(true).open(&work).and_then(|mut f| rebuild(&mut f, census));
         let (rebuilt, skipped) = match directories {
@@ -1104,7 +1157,7 @@ impl Ctx<'_> {
         };
         self.note(&format!("改正目录用了 {:?}: {rebuilt:?} {skipped:?}", started.elapsed()));
         let directories = Directories {
-            rebuilt: rebuilt.iter().filter_map(|t| table_name(base, t.relation)).collect(),
+            rebuilt: rebuilt.into_iter().filter_map(|t| Some((table_name(base, t.relation)?, t))).collect(),
             skipped: skipped.into_iter().filter_map(|t| Some((table_name(base, t.relation)?, t.reason))).collect(),
         };
         let mut copy = Cancellable(File::open(&work).map_err(|e| format!("读取副本失败:{e}"))?, self.cancel);
@@ -1115,7 +1168,7 @@ impl Ctx<'_> {
         }
         match indexed {
             Ok(true) => {}
-            Ok(false) => self.note("内存不足,没有读出各事务的状态:引擎找不到的记录全部算作丢失"),
+            Ok(false) => self.note("内存不足,没有读出各事务的状态:引擎找不到的记录都无法判断有没有提交过"),
             Err(e) => {
                 self.note(&format!("列出数据页失败: {e}"));
                 self.disk_full(&work)?;
@@ -1416,7 +1469,32 @@ fn table_name(base: &Snapshot, id: u16) -> Option<String> {
 /// 没能直接从文件中清点记录时,丢失的记录可能没有列出来,必须说明。
 fn unchecked(census: &Census) -> Option<String> {
     let why = census.failed?;
-    Some(format!("没能直接从文件中核对记录数({why})。如果有记录因损坏找不到,下面的数目不会包括它们。"))
+    Some(format!(
+        "没能直接从文件中核对记录数({why})。如果有记录因损坏找不到,下面的数目不会包括它们;\
+         有没有重复的记录、有没有混进别的表的记录,也没有检查。"
+    ))
+}
+
+/// 记录事务状态的地方有损坏时的说明。
+fn states_note(census: &Census, base: &Snapshot) -> Option<String> {
+    let mut parts = Vec::new();
+    if census.newest > 0 {
+        parts.push("数据库的文件头是较早时的内容,已在副本中改正");
+    }
+    if census.states_damaged {
+        parts.push("数据库中记录每次保存有没有完成的地方有损坏");
+    }
+    if !census.unknown.is_empty() {
+        parts.push("有些记录无法判断是否保存过,没有放入新库,数目见下面各表");
+    }
+    // 建表有没有完成也可能无法判断,这时引擎不知道有这张表。
+    let known = |id: &u16| base.info.is_none() || table_name(base, *id).is_some();
+    let stray: u64 = census.live.iter().chain(&census.unknown).filter(|(id, _)| !known(id)).map(|(_, n)| n).sum();
+    let stray = format!("另有 {stray} 条记录所属的表找不到了,可能是删除了一半的表,也可能是新建的表没有救回");
+    if census.states_damaged && !stray.starts_with("另有 0 ") {
+        parts.push(&stray);
+    }
+    (!parts.is_empty()).then(|| parts.join(";") + "。")
 }
 
 /// 没有提交的记录不算丢失。但记录提交状态的地方本身有损坏时,这个判断不一定对,要说明有多少。
@@ -1474,38 +1552,51 @@ fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Can
     let mut same = 0;
     for (table, n) in &base.rows {
         let (hidden, repeated) = (base.hidden(table), base.repeated(table));
-        let unread = best.salvage.as_ref().is_some_and(|s| s.tables.iter().any(|t| t.table == *table && t.hidden > 0));
-        let found = if best.found_all(base, table) { "。目录损坏,已重建,记录已找回" } else { "" };
+        let unread = best.salvaged(table).is_some_and(|t| t.hidden > 0);
+        let unknown = match best.unknown(base, table) {
+            0 => String::new(),
+            n => format!(";另有 {n} 条记录或修改无法判断是否保存过,没有放入新库"),
+        };
+        // 不体现在记录数上的情况,有一样就不能说一致。
+        let more = format!("{}{unknown}", best.rebuilding(base, table));
         // 重复的在上面说明中单独列出,这里不算。
-        match (n, best.snap.distinct(table)) {
+        out += &match (n, best.snap.distinct(table)) {
             (Some(n), Some(m)) if hidden > 0 || repeated > 0 => {
-                out += &format!("表 {table}:引擎读出 {n} 条");
+                let mut line = format!("表 {table}:引擎读出 {n} 条");
                 if repeated > 0 {
-                    out += &format!("(其中 {repeated} 条是重复的或者别的表的)");
+                    line += &format!("(其中 {repeated} 条是重复的或者别的表的)");
                 }
                 if hidden > 0 {
-                    out += &format!(",另有至少 {hidden} 条在文件中却找不到");
+                    line += &format!(",另有至少 {hidden} 条在文件中却找不到");
                 }
-                out += &format!(";修复后 {m} 条");
                 let expected = n - repeated + hidden;
-                out += &if m < expected { format!(",至少少 {} 条\n", expected - m) } else { format!("{found}\n") };
+                let less = if m < expected { format!(",至少少 {} 条", expected - m) } else { String::new() };
+                format!("{line};修复后 {m} 条{less}{more}\n")
             }
             // 具体的数目已在上面的说明中。
-            (Some(n), Some(m)) if m >= *n && unread => out += &format!("表 {table}:原有至少 {n} 条,修复后 {m} 条,仍有丢失\n"),
-            (Some(n), Some(m)) if m >= *n && !found.is_empty() => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条{found}\n"),
-            (Some(n), Some(m)) if m >= *n => same += 1,
-            (Some(n), Some(m)) => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条,少 {} 条\n", n - m),
-            (Some(n), None) => out += &format!("表 {table}:原有 {n} 条,修复后读不出来\n"),
-            (None, Some(m)) if !found.is_empty() => {
-                let live = base.live.get(table).copied().unwrap_or(0);
-                out += &format!("表 {table}:引擎读不出来,文件中至少有 {live} 条记录;修复后 {m} 条{found}\n");
+            (Some(n), Some(m)) if m >= *n && unread => format!("表 {table}:原有至少 {n} 条,修复后 {m} 条,仍有丢失{more}\n"),
+            (Some(n), Some(m)) if m >= *n && !more.is_empty() => format!("表 {table}:原有 {n} 条,修复后 {m} 条{more}\n"),
+            (Some(n), Some(m)) if m >= *n => {
+                same += 1;
+                continue;
             }
-            (None, Some(m)) => match base.live.get(table) {
-                Some(live) => out += &format!("表 {table}:原有至少 {live} 条,修复后 {m} 条,可能有丢失\n"),
-                None => out += &format!("表 {table}:原有条数无法统计,修复后 {m} 条,可能有丢失\n"),
-            },
-            (None, None) => out += &format!("表 {table}:没有救回来\n"),
-        }
+            (Some(n), Some(m)) => format!("表 {table}:原有 {n} 条,修复后 {m} 条,少 {} 条{more}\n", n - m),
+            (Some(n), None) => format!("表 {table}:原有 {n} 条,修复后读不出来{unknown}\n"),
+            (None, Some(m)) => {
+                let live = base.live.get(table).copied();
+                if best.rebuilding(base, table).is_empty() {
+                    match live {
+                        Some(live) => format!("表 {table}:原有至少 {live} 条,修复后 {m} 条,可能有丢失{more}\n"),
+                        None => format!("表 {table}:原有条数无法统计,修复后 {m} 条,可能有丢失{more}\n"),
+                    }
+                } else {
+                    let live = live.unwrap_or(0);
+                    let less = if m < live { format!(",至少少 {} 条", live - m) } else { String::new() };
+                    format!("表 {table}:引擎读不出来,文件中至少有 {live} 条记录;修复后 {m} 条{less}{more}\n")
+                }
+            }
+            (None, None) => format!("表 {table}:没有救回来{unknown}\n"),
+        };
     }
     out + &format!("记录数一致的表:{same} 个;修复后共 {} 条记录。\n", best.total())
 }
@@ -1581,7 +1672,7 @@ mod tests {
     fn rebuilt(rows: i64) -> Candidate {
         let table = crate::salvage::TableSalvage { table: "T".into(), ..Default::default() };
         let mut c = candidate(rows, Some(Salvage { tables: vec![table], ..Default::default() }));
-        c.directories.rebuilt.insert("T".into());
+        c.directories.rebuilt.insert("T".into(), Rebuilt { relation: 128, slots: 1, ..Default::default() });
         c
     }
 
@@ -1596,12 +1687,48 @@ mod tests {
         let text = report(Status::Partial, &base, None, &rebuilt(90), &[]);
         assert!(text.contains("表 T:引擎读出 100 条(其中 30 条是重复的或者别的表的),另有至少 20 条在文件中却找不到;修复后 90 条。目录损坏,已重建,记录已找回\n"), "{text}");
         assert!(rebuilt(90).directory_notes(&base).is_empty());
+        // 重建了整个指针页,或者有任何内容没有找回时,不能这样说。
+        let sentence = |change: fn(&mut Candidate, &mut Snapshot)| {
+            let (mut c, mut base) = (rebuilt(90), base.clone());
+            change(&mut c, &mut base);
+            c.rebuilding(&base, "T")
+        };
+        assert_eq!(sentence(|_, _| ()), FOUND);
+        assert!(sentence(|c, _| c.directories.rebuilt.get_mut("T").unwrap().pages = 1).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
+        let losses: [fn(&mut Candidate, &mut Snapshot); 6] = [
+            |c, _| c.directories.rebuilt.get_mut("T").unwrap().left = 1,
+            |c, _| c.salvage.as_mut().unwrap().tables[0].incomplete = 1,
+            |c, _| c.salvage.as_mut().unwrap().tables[0].unknown = 1,
+            |_, base| base.unknown = [("T".to_owned(), 1)].into(),
+            |_, base| base.blobs_lost = ["T".to_owned()].into(),
+            |_, base| base.live = [("T".to_owned(), 91)].into(),
+        ];
+        losses.into_iter().for_each(|change| assert!(sentence(change).contains("有内容没有找回")));
         let blobs = Snapshot { blobs_lost: ["T".to_owned()].into(), ..base.clone() };
         assert!(rebuilt(90).directory_notes(&blobs)[0].contains("长文本、图片等内容无法找回"));
         // 采用了有重复的一份时要说明。
         let text = report(Status::Partial, &base, None, &copied, &copied.directory_notes(&base));
         assert!(text.contains("修复后的数据库中有重复的记录") && text.contains("T 约 30 条") && text.contains("没有重建"), "{text}");
         assert!(text.contains("修复后 70 条,至少少 20 条"), "{text}");
+    }
+
+    /// 无法判断有没有保存过的记录:不影响各级别的比较,不算丢失,但也不能说一致。
+    #[test]
+    fn unknown_rows_are_neither_lost_nor_whole() {
+        let base = Snapshot { unknown: [("T".to_owned(), 17)].into(), ..damaged(100, 0, 100) };
+        let copied = candidate(100, None);
+        assert!(!copied.lacks_rows(&base) && base.hidden("T") == 0);
+        let text = report(Status::Partial, &base, None, &copied, &[]);
+        assert!(text.contains("表 T:原有 100 条,修复后 100 条;另有 17 条记录或修改无法判断是否保存过,没有放入新库\n"), "{text}");
+        assert!(text.contains("记录数一致的表:0 个"), "{text}");
+        let unreadable = Snapshot { rows: [("T".to_owned(), None)].into(), live: BTreeMap::new(), ..base.clone() };
+        let text = report(Status::Partial, &unreadable, None, &candidate(0, None), &[]);
+        assert!(text.contains("可能有丢失;另有 17 条") && !text.contains("至少少"), "{text}");
+        let census = Census { unknown: [(128, 17)].into(), states_damaged: true, newest: 9, ..Default::default() };
+        assert!(states_note(&census, &base).unwrap().contains("文件头") && states_note(&Census::default(), &base).is_none());
+        // 引擎不知道的表。
+        let base = Snapshot { info: Some(json!({ "tables": ["A"], "ids": [129] })), ..Default::default() };
+        assert!(states_note(&census, &base).unwrap().contains("另有 17 条记录所属的表找不到了"));
     }
 
     /// 记录数相同时,重建过目录的一份更好:前两级可能悄悄丢了 BLOB。除非它缺少别的内容。
@@ -1645,7 +1772,7 @@ mod tests {
     fn a_missing_check_is_reported() {
         assert_eq!(unchecked(&Census::default()), None);
         let text = unchecked(&Census { failed: Some("内存不足"), ..Default::default() }).unwrap();
-        assert!(text.contains("没能直接从文件中核对记录数(内存不足)"), "{text}");
+        assert!(text.contains("没能直接从文件中核对记录数(内存不足)") && text.contains("重复的记录") && text.contains("别的表的记录"), "{text}");
     }
 
     #[test]

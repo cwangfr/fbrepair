@@ -449,7 +449,9 @@ fn endless_loop_is_skipped() {
     run.intact_except(&["ORDERS"]);
     assert_eq!((run.tables["ORDERS"].lost.len(), run.tables["ORDERS"].extra.len()), (1, 0));
     assert!(run.log.contains("引擎停住"), "{}", run.log);
-    run.mentions(&["表 ORDERS:有 1 条记录读不出来"]);
+    // 这条记录的事务编号也是乱的。
+    run.mentions(&["表 ORDERS:有 1 条记录读不出来,也无法判断是否保存过"]);
+    assert!(!run.text.contains("没有发现读不出来"), "{}", run.text);
 }
 
 /// 各种字符集、数值和日期的边界值逐字节不变。

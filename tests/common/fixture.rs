@@ -326,6 +326,12 @@ impl Table {
         db.query(&self.select(), &[])
     }
 
+    /// 各行除了 BLOB 以外的内容,以及整行的内容。后者在有 BLOB 读不出来时为 None。
+    pub fn read_apart(&self, db: &Db) -> Result<Vec<(String, Option<RowHash>)>, FbError> {
+        let rest = |row: &[Value]| format!("{:?}", self.columns.iter().zip(row).filter(|c| !c.0.blob).map(|c| c.1).collect::<Vec<_>>());
+        Ok(self.read_raw(db)?.iter().map(|row| (rest(row), self.hash(db, row).ok())).collect())
+    }
+
     /// 以 `RDB$DB_KEY` 读取一条记录。
     pub fn read_by_db_key(&self, db: &Db, key: [u8; 8]) -> Result<Option<Vec<Value>>, FbError> {
         let sql = format!("{} WHERE RDB$DB_KEY = ?", self.select());
