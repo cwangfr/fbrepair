@@ -48,16 +48,18 @@ use crate::{
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
-    rawpage::candidate_records,
+    rawpage::defines_shadow,
     runtime::{cleanup_stale, wide, Runtime},
 };
 
 /// 子进程既没有输出,也没有占用处理器或读写文件,超过这个时间就认为已经停住。
-const IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// 系统把大量缓存写入慢速磁盘时,也会很久看不到变化,所以不能太短。
+const IDLE_LIMIT: Duration = Duration::from_secs(300);
 /// 占用着处理器,但没有输出也没有读写文件:可能陷入了死循环。大库在内存中排序也会这样,所以多等一些。
 const SPIN_LIMIT: Duration = Duration::from_secs(600);
 /// 试运行引擎的时限。
-const PROBE_LIMIT: Duration = Duration::from_secs(30);
+/// 旧电脑上杀毒软件会先扫描刚释放的引擎文件。
+const PROBE_LIMIT: Duration = Duration::from_secs(90);
 /// 逐个读取表时,停住这么多次之后其余的不再尝试。
 const MAX_STALLS: u32 = 3;
 
@@ -188,6 +190,7 @@ fn job(args: &[&str]) -> Result<Json, FbError> {
         }
         ["verify", db] => verify(fb, db, VERIFY_DIAGNOSE),
         ["mend", db] => verify(fb, db, VERIFY_MEND),
+        ["online", db] => svc::bring_online(fb, db).map(|()| Json::Null),
         ["sweep", db] => sweep(fb, db).map(|()| Json::Null),
         ["backup", db, fbk, "plain"] => svc::backup(fb, db, fbk, BACKUP_PLAIN, &mut log).map(|()| Json::Null),
         ["backup", db, fbk, "ignore"] => svc::backup(fb, db, fbk, BACKUP_IGNORE_ERRORS, &mut log).map(|()| Json::Null),
@@ -350,7 +353,12 @@ fn object_list(db: &Db, dialect: u16, kind: &str) -> Result<Vec<String>, FbError
             .collect(),
         "生成器" => {
             let mut list = Vec::new();
-            for name in names("RDB$GENERATORS", "RDB$GENERATOR_NAME")? {
+            // 系统标志不为 0 的是引擎自己的计数器(如 SQL$DEFAULT),恢复后会重新编号。
+            for r in read("RDB$GENERATORS", "RDB$GENERATOR_NAME, COALESCE(RDB$SYSTEM_FLAG, 0)")? {
+                let name = r[0].clone();
+                if !user(&name) || r[1] != "0" {
+                    continue;
+                }
                 let value = db.query(&format!("SELECT GEN_ID({}, 0) FROM RDB$DATABASE", quoted(&name, dialect)), &[])?;
                 match value.first().and_then(|r| r.first()) {
                     Some(Value::Int(n)) => list.push(format!("{name} = {n}")),
@@ -628,9 +636,26 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
     }
 }
 
-/// `RDB$FILES` 的表编号:影子文件和增量备份文件。
-const RDB_FILES: u16 = 10;
-const SHADOW: &str = "这个数据库带有(或曾经带有)影子文件,本工具处理不了,请联系技术人员。";
+const OFFLINE: &str = "原库处于离线(停用)状态,软件可能因此打不开它。";
+const SHADOW: &str = "这个数据库带有影子文件,本工具处理不了,请联系技术人员。";
+
+/// 读大文件时随时可以取消。
+struct Cancellable<'a>(File, &'a AtomicBool);
+
+impl Read for Cancellable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.load(Ordering::Relaxed) {
+            return Err(io::Error::other(CANCELLED));
+        }
+        self.0.read(buf)
+    }
+}
+
+impl io::Seek for Cancellable<'_> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
 
 impl Ctx<'_> {
     fn note(&mut self, line: &str) {
@@ -665,10 +690,16 @@ impl Ctx<'_> {
         self.step("正在复制数据库(原文件不会改动)…");
         self.copy(original, size, &work)?;
         // 必须在引擎第一次打开副本之前检查:引擎会打开、甚至写入生产环境的影子文件。
-        let shadows = File::open(&work).and_then(|mut f| candidate_records(&mut f, header.page_size, RDB_FILES));
-        if !shadows.map_err(|e| format!("读取副本失败:{e}"))?.is_empty() {
+        let mut copy = Cancellable(File::open(&work).map_err(|e| format!("读取副本失败:{e}"))?, self.cancel);
+        let shadow = defines_shadow(&mut copy, header.page_size);
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        if shadow.map_err(|e| format!("读取副本失败:{e}"))? {
             return Err(SHADOW.into());
         }
+        drop(copy);
+        self.online(header, &work)?;
 
         self.step("正在读取表和记录数…");
         let base = self.snapshot(&work)?;
@@ -676,7 +707,15 @@ impl Ctx<'_> {
             return Err(SHADOW.into());
         }
         self.step("正在检查损坏情况…");
+        // 引擎把每个错误所在的表写进自己的日志。
+        let engine_log = self.rt.dir.join("firebird.log");
+        let _ = fs::remove_file(&engine_log);
         let errors = self.verify("verify", &work)?;
+        let found = String::from_utf8_lossy(&fs::read(&engine_log).unwrap_or_default()).into_owned();
+        self.note(&found);
+        // 备份要经过系统索引查找各种定义,这些索引缺了内容,就会悄悄漏掉一部分,逐项核对也未必都能发现。
+        let system = errors.is_some_and(|e| e.index > 0)
+            && (found.contains("in table RDB$") || !found.contains("in table "));
 
         self.step("正在尝试直接备份并恢复…");
         let mut best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", &base)?;
@@ -686,6 +725,7 @@ impl Ctx<'_> {
             self.step("直接备份不完整,正在修补数据库(mend)…");
             // 从原库重新复制:前面的步骤可能已经改动了副本。
             self.copy(original, size, &work)?;
+            self.online(header, &work)?;
             let mut last = u32::MAX;
             for _ in 0..3 {
                 self.call(&["mend", &work])?.ok();
@@ -713,9 +753,16 @@ impl Ctx<'_> {
         }
 
         let Some(best) = best else {
-            let report = "修复失败:直接备份、修补后备份、清理后重试都没有成功。\n原数据库没有改动。\
-                          请把工作目录中的“log.txt”交给技术人员。\n";
-            return Ok((Status::Failed, report.into(), None));
+            let mut report = "修复失败:直接备份、修补后备份、清理后重试都没有成功。\n原数据库没有改动。\
+                              请把工作目录中的“log.txt”交给技术人员。\n"
+                .to_owned();
+            if errors.is_some_and(|e| e.total() == 0) {
+                report += "注意:校验没有发现损坏。失败可能是因为某个定义无法备份恢复,而不是数据损坏,原因见 log.txt。\n";
+            }
+            if header.shutdown() {
+                report += &format!("注意:{OFFLINE}\n");
+            }
+            return Ok((Status::Failed, report, None));
         };
         // 不采用的那一份占空间,删掉。
         for name in ["level1.fdb", "level2.fdb"] {
@@ -726,7 +773,7 @@ impl Ctx<'_> {
         self.step("正在检查修复后的数据库…");
         let clean = self.verify("verify", best.path.to_str().unwrap_or_default())?.is_some_and(|e| e.total() == 0);
         // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
-        let whole = best.complete(&base) && best.failed_indexes.is_empty() && clean && !best.mended;
+        let whole = best.complete(&base) && best.failed_indexes.is_empty() && clean && !best.mended && !system;
         let status = match errors {
             Some(e) if whole && e.total() == 0 => Status::Healthy,
             Some(e) if whole && e.index_only() => Status::Fixed,
@@ -742,6 +789,9 @@ impl Ctx<'_> {
                 best.failed_indexes.join("、")
             ));
         }
+        if system {
+            notes.push("数据库的内部目录(系统索引)损坏,恢复时可能漏掉部分定义,软件可能因此出错。".into());
+        }
         if best.mended {
             notes.push("数据库经过修补,损坏位置附近的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
@@ -755,7 +805,7 @@ impl Ctx<'_> {
             notes.push("“强制写入”设置与原库不同。".into());
         }
         if header.shutdown() {
-            notes.push("原库处于离线(停用)状态,软件可能因此打不开它。".into());
+            notes.push(OFFLINE.into());
         }
         let report = report(status, &base, errors, &best, &notes);
         if status == Status::Healthy {
@@ -763,6 +813,14 @@ impl Ctx<'_> {
             return Ok((status, report, None));
         }
         Ok((status, report, Some(best.path)))
+    }
+
+    /// 原库处于离线状态时,先让副本联机,否则引擎拒绝打开它。
+    fn online(&mut self, header: &Header, work: &str) -> Result<(), String> {
+        if header.shutdown() {
+            self.call(&["online", work])?.ok();
+        }
+        Ok(())
     }
 
     /// 备份 `work`,恢复成 `fdb`,让它联机并统计行数。得不到可用的新库时返回 None。
@@ -835,13 +893,13 @@ impl Ctx<'_> {
                     next = i + 1;
                 }
             })?;
-            match result {
+            let stalled = match result {
                 Ok(_) => break,
-                Err(e) if e == STALLED => stalls += 1,
-                Err(_) => {}
-            }
-            // 没有报告任何一项就结束了:跳过正在读的那一项。报告过的,下一次从它的后一项开始。
-            at = if next == at { at + 1 } else { next };
+                Err(e) => e == STALLED,
+            };
+            stalls += u32::from(stalled);
+            // 停住、或者没有报告任何一项就结束了:跳过正在读的那一项,不再为它等一次。
+            at = if stalled || next == at { next + 1 } else { next };
         }
         Ok(values)
     }
@@ -910,7 +968,8 @@ impl Ctx<'_> {
             .spawn();
         let mut child = match child {
             Ok(child) => Guard::new(child),
-            Err(e) => return Ok(Err(format!("启动子进程失败: {e}"))),
+            // 程序文件不见了,多半是被杀毒软件删除。换修复方法没有用。
+            Err(e) => return Err(format!("无法启动修复程序(可能被杀毒软件拦截):{e}")),
         };
         let out = BufReader::new(child.0.stdout.take().expect("标准输出已重定向"));
         let (tx, rx) = channel();
@@ -1097,7 +1156,12 @@ impl Outcome {
         let ext = self.original.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let backup = self.original.with_file_name(format!("{stem}.original-{}{ext}", self.stamp));
         if backup.exists() {
-            return Err(format!("{} 已经存在", backup.display()));
+            // 上一次替换到一半失败,而且没能改回原名。
+            if self.original.exists() {
+                return Err(format!("{} 已经存在", backup.display()));
+            }
+            fs::rename(&backup, &self.original)
+                .map_err(|e| format!("原库现在的名字是 {},改回原名失败:{e}", backup.display()))?;
         }
         File::options().write(true).open(new).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
         let [a, b, c] = [&self.original, new, &backup].map(|p| wide(p.as_os_str()));

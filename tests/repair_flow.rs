@@ -9,7 +9,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::Path,
-    process::{Child, Command},
+    os::windows::fs::OpenOptionsExt,
+    process::{Child, Command, Stdio},
     sync::{Mutex, PoisonError},
     thread::sleep,
     time::{Duration, Instant},
@@ -17,10 +18,14 @@ use std::{
 
 use common::{
     corrupt::{inflict, Damage, Raw},
+    engine,
     fixture::{build, tables, FixtureOpts},
-    open, Dir,
+    open, Dir, SYSDBA,
 };
-use fbrepair::{fb::db::Value, rawpage::db_key};
+use fbrepair::{
+    fb::db::{attach, create, AttachOpts, Db, Value},
+    rawpage::db_key,
+};
 
 // ---- 子进程 ----
 
@@ -65,7 +70,70 @@ fn put(path: &Path, raw: &Raw, page: u32, content: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// 真实数据库中常见的各种定义,以及删过表、改过字段的历史。
+const RICH: &[&str] = &[
+    "CREATE DOMAIN D_NAME AS VARCHAR(20) DEFAULT 'x' NOT NULL CHECK (VALUE <> 'bad')",
+    "CREATE DOMAIN D_NUM AS NUMERIC(15,2) DEFAULT 0",
+    "CREATE EXCEPTION E_STOP 'stop'",
+    "CREATE ROLE R_CASH", "CREATE ROLE R_BOSS",
+    "CREATE GENERATOR G1", "SET GENERATOR G1 TO 123456", "CREATE GENERATOR G2", "SET GENERATOR G2 TO -5",
+    "CREATE TABLE GONE (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER CHECK (V > 0))",
+    "CREATE TABLE A (ID INTEGER NOT NULL PRIMARY KEY, N D_NAME, M D_NUM, U INTEGER NOT NULL UNIQUE, C INTEGER CHECK (C > 0), C2 INTEGER DEFAULT 7 NOT NULL CHECK (C2 < 100), ARR INTEGER [1:5], B BLOB SUB_TYPE 1, X COMPUTED BY (ID * 2))",
+    "CREATE TABLE B (ID INTEGER NOT NULL PRIMARY KEY, A_ID INTEGER REFERENCES A ON DELETE CASCADE ON UPDATE CASCADE, A2 INTEGER, CONSTRAINT FK2 FOREIGN KEY (A2) REFERENCES A ON DELETE SET NULL)",
+    "CREATE TABLE NOKEY (S VARCHAR(10), T VARCHAR(10))",
+    "CREATE GLOBAL TEMPORARY TABLE TMP1 (ID INTEGER NOT NULL PRIMARY KEY, V VARCHAR(5) DEFAULT 'q') ON COMMIT DELETE ROWS",
+    "CREATE INDEX IX_EXPR ON A COMPUTED BY (UPPER(N))",
+    "CREATE UNIQUE DESCENDING INDEX IX_UD ON A (U, C)",
+    "CREATE INDEX IX_OFF ON B (A2)", "ALTER INDEX IX_OFF INACTIVE",
+    "CREATE VIEW V1 (K, NN) AS SELECT ID, N FROM A WHERE C > 5 WITH CHECK OPTION",
+    "CREATE VIEW V2 AS SELECT K FROM V1",
+    "CREATE PROCEDURE P1 (I INTEGER, J INTEGER = 5) RETURNS (R INTEGER) AS BEGIN R = I + J; SUSPEND; END",
+    "CREATE PROCEDURE P2 AS DECLARE Z INTEGER; BEGIN SELECT R FROM P1(1) INTO :Z; IF (Z > 1000) THEN EXCEPTION E_STOP; END",
+    "CREATE TRIGGER T_A FOR A BEFORE INSERT OR UPDATE POSITION 3 AS BEGIN IF (NEW.ID IS NULL) THEN NEW.ID = GEN_ID(G1, 1); END",
+    "CREATE TRIGGER T_OFF FOR A INACTIVE AFTER DELETE AS BEGIN END",
+    "CREATE TRIGGER T_DB ON CONNECT AS BEGIN IF (1 = 0) THEN EXCEPTION E_STOP; END",
+    "DECLARE EXTERNAL FUNCTION LOWER2 CSTRING(80) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lower' MODULE_NAME 'ib_udf'",
+    "DECLARE EXTERNAL FUNCTION LPAD2 CSTRING(80), INTEGER, CSTRING(1) RETURNS CSTRING(80) FREE_IT ENTRY_POINT 'IB_UDF_lpad' MODULE_NAME 'ib_udf'",
+    "GRANT SELECT ON A TO PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE (N, M) ON A TO CASHIER WITH GRANT OPTION",
+    "GRANT ALL ON B TO ROLE R_CASH", "GRANT R_CASH TO CASHIER WITH ADMIN OPTION", "GRANT EXECUTE ON PROCEDURE P1 TO PROCEDURE P2",
+    "GRANT EXECUTE ON PROCEDURE P1 TO CASHIER", "GRANT SELECT ON A TO VIEW V1", "GRANT INSERT ON B TO TRIGGER T_A", "GRANT SELECT ON V1 TO PUBLIC",
+    "GRANT REFERENCES (ID) ON A TO CASHIER", "GRANT SELECT ON GONE TO CASHIER",
+    "COMMENT ON TABLE A IS 'table a'",
+    "INSERT INTO A (ID, N, U, C) VALUES (1, 'one', 1, 6)", "INSERT INTO A (ID, N, U, C) VALUES (2, 'two', 2, 7)",
+    "INSERT INTO B VALUES (1, 1, 2)", "INSERT INTO NOKEY VALUES ('a', 'b')", "INSERT INTO NOKEY VALUES ('c', 'd')",
+    "DROP TABLE GONE",
+    "ALTER TABLE NOKEY ADD LATER INTEGER DEFAULT 3 NOT NULL", "ALTER TABLE B ADD D2 D_NAME", "ALTER TABLE NOKEY ALTER LATER TO LATER2",
+    "ALTER TABLE NOKEY DROP T", "INSERT INTO NOKEY VALUES ('e', 9)",
+];
+
+fn rich(dialect: u8, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let path = path.to_str().unwrap();
+    let run = |db: Db, statements: &[&str]| {
+        for sql in statements {
+            db.exec(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        db.close().unwrap();
+    };
+    run(create(&engine().1, path, "SYSDBA", 4096, dialect).unwrap(), RICH);
+    // 另一个用户的表和过程。
+    let bob = AttachOpts { user: "BOB", ..SYSDBA };
+    let own = [
+        "CREATE TABLE BOBS (ID INTEGER NOT NULL PRIMARY KEY, V INTEGER DEFAULT 1)",
+        "GRANT SELECT ON BOBS TO ALICE",
+        "CREATE PROCEDURE BP AS BEGIN END",
+        "GRANT EXECUTE ON PROCEDURE BP TO ALICE",
+    ];
+    run(attach(&engine().1, path, &bob).unwrap(), &own);
+}
+
 fn make(kind: &str, dir: &Path) {
+    match kind {
+        "rich1" => return rich(1, dir),
+        "rich3" => return rich(3, dir),
+        _ => {}
+    }
     let shadow = matches!(kind, "shadow_manual" | "shadow_moved");
     let path = build(dir, FixtureOpts { rows: 2000, owner: "APPUSER".into(), shadow, ..Default::default() }).path;
     fs::copy(&path, dir.join("good.fdb")).unwrap();
@@ -114,7 +182,46 @@ fn make(kind: &str, dir: &Path) {
         }
         assert!(changed > 0, "没有改动任何索引页");
     };
+    let exec = |statements: &[&str]| {
+        let db = open(text);
+        for sql in statements {
+            db.exec(sql).unwrap();
+        }
+        db.close().unwrap();
+    };
+    let shutdown = |flags: u16| {
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[42] |= flags as u8;
+        bytes[43] |= (flags >> 8) as u8;
+        fs::write(&path, bytes).unwrap();
+    };
     let damage = match kind {
+        "used_nbackup" => return exec(&["ALTER DATABASE BEGIN BACKUP", "ALTER DATABASE END BACKUP"]),
+        "difference_file" => {
+            return exec(&[&format!("ALTER DATABASE ADD DIFFERENCE FILE '{}'", dir.join("D.DLT").display())])
+        }
+        "dropped_shadow" => {
+            let create = format!("CREATE SHADOW 1 '{}'", dir.join("S.SHD").display());
+            exec(&[&create, "DROP SHADOW 1"]);
+            // 有后续事务之后,旧版本仍留在文件中,但不再有内容。
+            return exec(&["SELECT COUNT(*) FROM RDB$FILES", "SELECT 1 FROM RDB$DATABASE"]);
+        }
+        // 引擎自身的限制:字段单独授过权,再改名,备份就无法恢复。
+        "renamed_grant" => {
+            return exec(&["GRANT UPDATE (CITY) ON CUSTOMERS TO CASHIER", "ALTER TABLE CUSTOMERS ALTER CITY TO TOWN"])
+        }
+        "offline_multi" => return shutdown(0x80),
+        "offline_full" => return shutdown(0x1000),
+        "lost_function" => {
+            exec(&["DECLARE EXTERNAL FUNCTION LPAD2 CSTRING(80), INTEGER, CSTRING(1) RETURNS CSTRING(80) FREE_IT \
+                    ENTRY_POINT 'IB_UDF_lpad' MODULE_NAME 'ib_udf'"]);
+            let sql = "DELETE FROM RDB$FUNCTION_ARGUMENTS WHERE RDB$FUNCTION_NAME = 'LPAD2'";
+            return stale_index(&[15], sql, &["RDB$FUNCTION_ARGUMENTS"]);
+        }
+        "lost_view_relation" => {
+            let sql = "DELETE FROM RDB$VIEW_RELATIONS WHERE RDB$VIEW_NAME = 'ORDER_VIEW' AND RDB$RELATION_NAME = 'CUSTOMERS'";
+            return stale_index(&[7], sql, &["RDB$VIEW_RELATIONS"]);
+        }
         "healthy" | "shadow_manual" => return,
         "shadow_moved" => return fs::rename(&path, dir.join("MOVED.FDB")).unwrap(),
         "shadow_auto" => {
@@ -188,7 +295,7 @@ struct Holder(Child, Dir);
 impl Holder {
     fn start(job: &str) -> Holder {
         let dir = Dir::new(job);
-        let holder = Holder(child_command(job, &dir.0).spawn().unwrap(), dir);
+        let holder = Holder(child_command(job, &dir.0).stdout(Stdio::null()).spawn().unwrap(), dir);
         let started = Instant::now();
         while !holder.1 .0.join("ready").exists() {
             assert!(started.elapsed() < Duration::from_secs(30), "没有就绪");
@@ -306,6 +413,60 @@ fn broken_keys_are_reported() {
     assert_eq!(case("orphan", "Partial", &["没有建成", "FK_ORDERS_PRODUCT"]).lost, Some(1));
 }
 
+/// 正常的库不能误报:那样运维人员会习惯于忽略警告。
+#[test]
+fn rich_healthy_databases_are_healthy() {
+    case("rich3", "Healthy", &["没有发现损坏"]);
+    case("rich1", "Healthy", &["没有发现损坏"]);
+}
+
+/// `RDB$FILES` 中也有增量备份的记录,它们不是影子文件。
+#[test]
+fn databases_that_used_backup_files_are_accepted() {
+    case("used_nbackup", "Healthy", &[]);
+    case("difference_file", "Healthy", &[]);
+}
+
+#[test]
+fn offline_databases_are_repaired() {
+    case("offline_multi", "Healthy", &["离线"]);
+    case("offline_full", "Healthy", &["离线"]);
+}
+
+/// 系统索引损坏时,核对清单未必能发现全部丢失,所以一律不能说修复完成。
+#[test]
+fn damaged_system_index_is_never_fixed() {
+    case("lost_function", "Partial", &["系统索引"]);
+    case("lost_view_relation", "Partial", &["系统索引"]);
+}
+
+/// 有程序占用文件、不允许改名时,替换失败,原库原样留在原处。
+#[test]
+fn failed_swap_leaves_the_original() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = Dir::new("flow-swap");
+    child("index", &dir.0);
+    let path = dir.0.join("DATA.FDB");
+    let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let run = repair(&dir, "DATA.FDB");
+    assert!(run.code == 2 && run.text.contains("替换失败") && run.text.contains("原数据库没有改动"), "{}", run.text);
+    assert!(run.lost.is_none() && path.exists());
+    drop(reader);
+}
+
+/// 取消后只剩原库。
+#[test]
+fn cancelling_leaves_nothing_behind() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = Dir::new("flow-cancel");
+    child("index", &dir.0);
+    let files = || fs::read_dir(&dir.0).unwrap().count();
+    let before = (files(), fs::read(dir.0.join("DATA.FDB")).unwrap());
+    let result = fbrepair::repair::repair(&dir.0.join("DATA.FDB"), &|_| (), &true.into());
+    assert_eq!(result.err().as_deref(), Some("已取消"));
+    assert!((files(), fs::read(dir.0.join("DATA.FDB")).unwrap()) == before);
+}
+
 /// 引擎的备份经过系统索引查找字段,索引缺一项时会悄悄丢掉整个字段。
 #[test]
 fn objects_lost_through_system_indexes_are_reported() {
@@ -315,8 +476,9 @@ fn objects_lost_through_system_indexes_are_reported() {
 
 #[test]
 fn objects_lost_by_mending_are_reported() {
-    case("trigger", "Partial", &["触发器"]);
-    case("procedure", "Partial", &["存储过程"]);
+    // 原库中的这一类也读不全,所以说不出具体的名字,只能说明无法核对。
+    case("trigger", "Partial", &["无法核对", "触发器"]);
+    case("procedure", "Partial", &["无法核对", "存储过程"]);
 }
 
 #[test]
@@ -325,6 +487,7 @@ fn hopeless_databases_fail_clearly() {
         assert_eq!(case(kind, "Failed", &["修复失败"]).lost, None);
     }
     case("header", "", &["不是 Firebird 数据库"]);
+    case("renamed_grant", "Failed", &["校验没有发现损坏"]);
 }
 
 #[test]
@@ -337,7 +500,9 @@ fn shadow_files_are_never_touched() {
 /// 引擎陷入死循环时按没有读写来判断,不会一直等下去。
 #[test]
 fn endless_loop_is_stopped() {
+    let started = Instant::now();
     let run = case("loop", "Partial", &["表 ORDERS"]);
+    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
     assert!(run.log.contains("引擎停住"), "{}", run.log);
 }
 

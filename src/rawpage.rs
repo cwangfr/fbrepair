@@ -62,6 +62,89 @@ pub fn candidate_records(
     Ok(found)
 }
 
+/// `RDB$FILES` 的表编号。它记录影子文件,也记录增量备份(nbackup)用过的差异文件。
+const RDB_FILES: u16 = 10;
+/// `RDB$FILES` 一条记录解压后的长度,以及其中 `RDB$SHADOW_NUMBER` 的位置和序号。
+const FILES_LEN: usize = 276;
+const FILES_SHADOW: usize = 274;
+const FILES_SHADOW_FIELD: usize = 5;
+/// 记录头标志:内容只是与另一版本的差异;内容分成多段。
+const DELTA: u16 = 32;
+const INCOMPLETE: u16 = 8;
+
+/// 数据库是否定义了(或刚删除、还能看到)影子文件。不经过引擎:引擎一打开副本就会打开生产环境的影子文件。
+///
+/// 检查所有版本的记录:删除没有提交时,旧版本仍然有效。读不懂的记录一律当作影子文件。
+pub fn defines_shadow(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<bool> {
+    if !valid_page_size(page_size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut page = vec![0u8; page_size as usize];
+    loop {
+        match f.read_exact(&mut page) {
+            Ok(()) if page_has_shadow(&page) => return Ok(true),
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn page_has_shadow(page: &[u8]) -> bool {
+    let word = |at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
+    if page[0] != PAGE_TYPE_DATA || word(20) != RDB_FILES {
+        return false;
+    }
+    let rows = usize::from(word(22)).min(max_records_per_page(page.len() as u16) as usize);
+    (0..rows).any(|slot| {
+        let entry = DIR_START + 4 * slot;
+        let (offset, len) = (usize::from(word(entry)), usize::from(word(entry + 2)));
+        if offset == 0 {
+            return false;
+        }
+        if len < RECORD_HEADER_LEN || offset + len > page.len() {
+            return true;
+        }
+        let flags = word(offset + 10);
+        // 删除标记本身没有内容,被删除的内容在它的旧版本中。
+        if flags & 1 != 0 {
+            return false;
+        }
+        if flags & (DELTA | INCOMPLETE | 4) != 0 {
+            return true;
+        }
+        match unpack(&page[offset + RECORD_HEADER_LEN..offset + len], FILES_LEN) {
+            Some(record) => {
+                let null = record[0] & (1 << FILES_SHADOW_FIELD) != 0;
+                !null && record[FILES_SHADOW..FILES_SHADOW + 2] != [0, 0]
+            }
+            None => true,
+        }
+    })
+}
+
+/// 解压一条记录:正数 n 之后是 n 个原样的字节,负数 -n 之后的一个字节重复 n 次。长度不是 `len` 时返回 None。
+fn unpack(mut data: &[u8], len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let (&control, rest) = data.split_first()?;
+        let n = usize::from((control as i8).unsigned_abs());
+        if n == 0 || out.len() + n > len {
+            return None;
+        }
+        if (control as i8) > 0 {
+            out.extend_from_slice(rest.get(..n)?);
+            data = &rest[n..];
+        } else {
+            out.resize(out.len() + n, *rest.first()?);
+            data = &rest[1..];
+        }
+    }
+    // 记录很短时引擎用 0 补足长度。
+    data.iter().all(|&b| b == 0).then_some(out)
+}
+
 /// `page` 必须是一整页(长度为合法页大小)。
 fn scan_page(page: &[u8], relation_id: u16, found: &mut Vec<u64>) {
     let word = |at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
@@ -116,6 +199,42 @@ mod tests {
 
     fn scan(bytes: Vec<u8>, relation: u16) -> Vec<u64> {
         candidate_records(&mut Cursor::new(bytes), PS, relation).unwrap()
+    }
+
+    /// `RDB$FILES` 中的一条记录,压缩后放在页中。
+    fn files_page(shadow: u16, flags: u16) -> Vec<u8> {
+        let mut p = data_page(0, RDB_FILES, &[(512, flags)]);
+        // 4 字节空值标志、270 字节的 1、2 字节影子编号。
+        let mut data = vec![4, 0xC0, 0, 0, 0, 0x80, 1, 0x80, 1, 0xF2, 1, 2];
+        data.extend(shadow.to_le_bytes());
+        p[525..525 + data.len()].copy_from_slice(&data);
+        p[26..28].copy_from_slice(&(13 + data.len() as u16).to_le_bytes());
+        p
+    }
+
+    fn shadow(bytes: Vec<u8>) -> bool {
+        defines_shadow(&mut Cursor::new(bytes), PS).unwrap()
+    }
+
+    #[test]
+    fn shadow_is_told_from_backup_difference_file() {
+        assert!(shadow(files_page(1, 0)));
+        assert!(!shadow(files_page(0, 0)));
+        // 旧版本同样要看。
+        assert!(shadow(files_page(1, 2)));
+        assert!(!shadow(data_page(0, RDB_FILES, &[(512, 1)])));
+        // 其他表的内容不看。
+        assert!(!shadow(data_page(0, 128, &[(512, 0)])));
+    }
+
+    #[test]
+    fn unreadable_file_records_count_as_shadow() {
+        assert!(shadow(files_page(0, 32)));
+        assert!(shadow(files_page(0, 8)));
+        assert!(shadow(data_page(0, RDB_FILES, &[(1020, 0)])));
+        let mut p = files_page(0, 0);
+        p[525] = 0;
+        assert!(shadow(p));
     }
 
     #[test]
