@@ -18,12 +18,14 @@ use std::{
 
 use libloading::os::windows::{Library, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_UNICODE_TRANSLATION, HMODULE},
+    Foundation::{ERROR_NO_UNICODE_TRANSLATION, HMODULE, MAX_PATH},
     Globalization::{
         GetACP, MultiByteToWideChar, WideCharToMultiByte, CP_ACP, CP_UTF8, WC_ERR_INVALID_CHARS, WC_NO_BEST_FIT_CHARS,
     },
+    Storage::FileSystem::{GetDriveTypeW, GetFullPathNameW},
     System::{
         LibraryLoader::GetModuleFileNameW, ProcessStatus::K32EnumProcessModules, Threading::GetCurrentProcess,
+        WindowsProgramming::DRIVE_REMOTE,
     },
 };
 
@@ -152,17 +154,41 @@ fn info_item(reply: &[u8], item: u8) -> Option<(&[u8], &[u8])> {
 
 /// 数据库或备份文件的路径,转成引擎使用的编码。
 ///
-/// 只接受绝对路径:引擎会把 `主机名:路径` 当成远程服务器,把其他写法当成别名。
+/// 只接受本机的 `X:\...`:引擎会把 `主机名:路径`、`\\主机名\...`(包括 `\\?\`)和映射的网络驱动器当成远程
+/// 服务器去连接,把没有目录的名字当成别名。`\\?\X:\...` 在不改变含义时去掉前缀。
 fn database_path(path: &str) -> Result<Vec<u8>, FbError> {
-    if !Path::new(path).is_absolute() || path.contains('\0') {
-        return Err(FbError::ours(format!("必须是绝对路径: {path:?}")));
+    let bad = |why: &str| FbError::ours(format!("数据库路径{why}: {path}"));
+    let plain = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let drive = matches!(plain.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic());
+    if !drive || plain.contains('\0') {
+        return Err(bad("必须是本机磁盘上的完整路径,如 D:\\DATA.FDB"));
     }
-    let path = to_acp(path.as_ref())?;
-    // 各接口的长度参数最小的是 i16。
-    if path.len() > i16::MAX as usize {
-        return Err(FbError::ours("路径过长"));
+    let wide = runtime::wide(plain.as_ref());
+    // 引擎不支持更长的路径。
+    if wide.len() > MAX_PATH as usize {
+        return Err(bad("过长"));
     }
-    Ok(path)
+    // 带前缀的写法不经系统整理;去掉前缀后若会被整理成别的路径,就不是同一个文件了。
+    if plain.len() != path.len() && full_path(&wide)? != wide[..wide.len() - 1] {
+        return Err(bad("含有不支持的写法"));
+    }
+    let root = runtime::wide(plain[..3].as_ref());
+    // SAFETY: root 以 0 结尾。
+    if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_REMOTE {
+        return Err(bad("在网络驱动器上,请在数据库所在的电脑上运行"));
+    }
+    Ok(to_acp(plain.as_ref())?)
+}
+
+/// 系统整理后的完整路径(处理 `.`、`..`、`/`、末尾的点和空格、设备名)。参数以 0 结尾,返回值不含。
+fn full_path(path: &[u16]) -> io::Result<Vec<u16>> {
+    let mut out = [0u16; 1024];
+    // SAFETY: path 以 0 结尾;缓冲区长度如实传入;不需要文件名的位置。
+    let len = unsafe { GetFullPathNameW(path.as_ptr(), out.len() as u32, out.as_mut_ptr(), null_mut()) };
+    match out.get(..len as usize) {
+        Some(full) if len != 0 => Ok(full.to_vec()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// 当前进程已加载的全部模块的路径。

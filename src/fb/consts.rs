@@ -16,6 +16,29 @@ pub const ISC_SPB_VERBOSE: u8 = 107;
 pub const ISC_SPB_OPTIONS: u8 = 108;
 pub const ISC_SPB_PRP_DB_ONLINE: u32 = 0x0200;
 
+pub const ISC_SPB_BKP_IGNORE_CHECKSUMS: u32 = 0x0001;
+pub const ISC_SPB_BKP_IGNORE_LIMBO: u32 = 0x0002;
+pub const ISC_SPB_BKP_METADATA_ONLY: u32 = 0x0004;
+pub const ISC_SPB_BKP_NO_GARBAGE_COLLECT: u32 = 0x0008;
+pub const ISC_SPB_BKP_NO_TRIGGERS: u32 = 0x8000;
+pub const ISC_SPB_RES_METADATA_ONLY: u32 = 0x0004;
+pub const ISC_SPB_RES_DEACTIVATE_IDX: u32 = 0x0100;
+pub const ISC_SPB_RES_NO_SHADOW: u32 = 0x0200;
+/// 不恢复约束。禁止使用,见 [`restore`](super::svc::restore)。
+pub const ISC_SPB_RES_NO_VALIDITY: u32 = 0x0400;
+pub const ISC_SPB_RES_CREATE: u32 = 0x2000;
+
+/// 级别 1 备份。
+pub const BACKUP_PLAIN: u32 = ISC_SPB_BKP_NO_GARBAGE_COLLECT | ISC_SPB_BKP_NO_TRIGGERS;
+/// 级别 2 备份。
+pub const BACKUP_IGNORE_ERRORS: u32 = BACKUP_PLAIN | ISC_SPB_BKP_IGNORE_CHECKSUMS | ISC_SPB_BKP_IGNORE_LIMBO;
+/// 仅结构备份。
+pub const BACKUP_METADATA_ONLY: u32 = BACKUP_PLAIN | ISC_SPB_BKP_METADATA_ONLY;
+/// 恢复。
+pub const RESTORE_FULL: u32 = ISC_SPB_RES_CREATE | ISC_SPB_RES_NO_SHADOW;
+/// 仅结构恢复。
+pub const RESTORE_METADATA_ONLY: u32 = RESTORE_FULL | ISC_SPB_RES_DEACTIVATE_IDX | ISC_SPB_RES_METADATA_ONLY;
+
 pub const ISC_ACTION_SVC_BACKUP: u8 = 1;
 pub const ISC_ACTION_SVC_RESTORE: u8 = 2;
 pub const ISC_ACTION_SVC_PROPERTIES: u8 = 8;
@@ -37,6 +60,18 @@ pub const ISC_DPB_USER_NAME: u8 = 28;
 pub const ISC_DPB_LC_CTYPE: u8 = 48;
 pub const ISC_DPB_SQL_DIALECT: u8 = 63;
 pub const ISC_DPB_NO_DB_TRIGGERS: u8 = 72;
+
+// `isc_dpb_verify` 的标志位。
+pub const ISC_DPB_PAGES: u8 = 1;
+pub const ISC_DPB_RECORDS: u8 = 2;
+pub const ISC_DPB_NO_UPDATE: u8 = 16;
+pub const ISC_DPB_REPAIR: u8 = 32;
+pub const ISC_DPB_IGNORE: u8 = 64;
+
+/// 诊断:只检查,不修改。
+pub const VERIFY_DIAGNOSE: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS | ISC_DPB_NO_UPDATE;
+/// 修补:标记或去除损坏的部分。
+pub const VERIFY_MEND: u8 = ISC_DPB_PAGES | ISC_DPB_RECORDS | ISC_DPB_REPAIR | ISC_DPB_IGNORE;
 
 // 事务参数。
 pub const ISC_TPB_VERSION3: u8 = 3;

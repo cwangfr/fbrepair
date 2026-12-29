@@ -20,6 +20,8 @@ pub fn backup(fb: &Fb, db: &str, fbk: &str, opts: u32, on_line: &mut dyn FnMut(&
 ///
 /// 返回 `Ok` 不代表所有索引都已重建:有索引无法重建时,引擎只在输出中说明,仍算成功,
 /// 但新库停在离线状态。调用者应检查 `RDB$INDICES`,再调用 [`bring_online`]。
+///
+/// `opts` 必须含 no_shadow(否则会在生产路径上建影子文件),且不得含 no_validity(会永久丢掉约束)。
 pub fn restore(
     fb: &Fb,
     fbk: &str,
@@ -28,6 +30,9 @@ pub fn restore(
     opts: u32,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<(), FbError> {
+    if opts & ISC_SPB_RES_NO_SHADOW == 0 || opts & ISC_SPB_RES_NO_VALIDITY != 0 {
+        return Err(FbError::ours(format!("恢复选项 {opts:#x} 不安全:必须带 no_shadow,不得带 no_validity")));
+    }
     let mut spb = Spb(vec![ISC_ACTION_SVC_RESTORE]);
     spb.path(ISC_SPB_BKP_FILE, fbk)?;
     spb.path(ISC_SPB_DBNAME, db)?;

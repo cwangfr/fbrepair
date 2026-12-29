@@ -34,8 +34,9 @@ impl ErrCounts {
 /// 一个字段的值。
 ///
 /// `Int` 是引擎内部的原始整数,读取和写入时含义相同,因此读出的值可以原样写回同类型的列:
-/// - `NUMERIC`/`DECIMAL`:未按小数位换算,如 `NUMERIC(9,2)` 的 1.50 是 150;
-/// - `DATE`:距 1858-11-17 的天数;`TIME`:万分之一秒数;`TIMESTAMP`:前者左移 32 位,或上后者;
+/// - `NUMERIC`/`DECIMAL`:未按小数位换算,如 `NUMERIC(9,2)` 的 1.50 是 150。方言 1 中精度超过 9 位的
+///   以浮点数存储,是 `Double`,已换算;
+/// - `DATE`:距 1858-11-17 的天数(方言 1 的 `DATE` 就是 `TIMESTAMP`);`TIME`:万分之一秒数;`TIMESTAMP`:前者左移 32 位,或上后者;
 /// - `BLOB`、数组:标识,只在同一个数据库中有意义。写入 BLOB 时也可以用 `Bytes` 直接给出内容。
 ///
 /// `Bytes` 是未经转换的文本;`CHAR` 列含末尾补足的空格。
@@ -63,6 +64,8 @@ pub struct Db<'f> {
     handle: Cell<Handle>,
     /// 语句使用的 SQL 方言。
     dialect: u16,
+    /// 连接时做过校验。
+    verified: bool,
 }
 
 /// 连接已有的数据库。之后的语句使用数据库自身的方言。
@@ -79,7 +82,7 @@ pub fn attach<'f>(fb: &'f Fb, db: &str, o: &AttachOpts) -> Result<Db<'f>, FbErro
         dpb.item(ISC_DPB_NO_DB_TRIGGERS, &[1])?;
     }
     // 先构造再连接:之后任何一步出错都由 Drop 断开。
-    let mut db = Db { fb, handle: Cell::new(0), dialect: 0 };
+    let mut db = Db { fb, handle: Cell::new(0), dialect: 0, verified: o.verify.is_some() };
     // SAFETY: 路径和参数的长度如实传入;句柄是有效的输入输出变量。
     fb.call(|status| unsafe {
         (fb.api.isc_attach_database)(
@@ -104,7 +107,7 @@ pub fn create<'f>(fb: &'f Fb, path: &str, user: &str, page_size: u16, dialect: u
     let mut dpb = Dpb::new(user)?;
     dpb.item(ISC_DPB_PAGE_SIZE, &u32::from(page_size).to_le_bytes())?;
     dpb.item(ISC_DPB_SQL_DIALECT, &u32::from(dialect).to_le_bytes())?;
-    let db = Db { fb, handle: Cell::new(0), dialect: dialect.into() };
+    let db = Db { fb, handle: Cell::new(0), dialect: dialect.into(), verified: false };
     // SAFETY: 同 attach。最后一个参数是数据库类型,固定为 0。
     fb.call(|status| unsafe {
         (fb.api.isc_create_database)(
@@ -140,8 +143,11 @@ impl Dpb {
 }
 
 impl Db<'_> {
-    /// 以 `verify` 方式连接时发现的错误个数。
+    /// 以 `verify` 方式连接时发现的错误个数。没有校验过则报错:引擎此时返回全 0,会被误认为没有损坏。
     pub fn err_counts(&self) -> Result<ErrCounts, FbError> {
+        if !self.verified {
+            return Err(FbError::ours("连接时没有要求校验,不知道有没有错误"));
+        }
         let n = self.info(&ISC_INFO_ERRORS)?;
         Ok(ErrCounts {
             page: n[0],
