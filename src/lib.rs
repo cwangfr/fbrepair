@@ -4,6 +4,9 @@ compile_error!("test-hooks 只能用于调试构建");
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod header;
+pub mod rawpage;
+
 #[cfg(windows)]
 pub mod fb;
 #[cfg(windows)]
