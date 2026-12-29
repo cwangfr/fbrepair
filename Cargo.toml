@@ -31,7 +31,21 @@ sha2 = "=0.10.9"
 libloading = "=0.8.6"
 # 默认 features 含 plotters(连带 wasm-bindgen、tokio),只开界面需要的。
 native-windows-gui = { version = "=1.0.13", default-features = false, features = ["file-dialog", "notice", "progress-bar", "textbox"] }
-windows-sys = "=0.59.0"
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+sha2 = "=0.10.9"
 
 [profile.dev]
 panic = "abort"
