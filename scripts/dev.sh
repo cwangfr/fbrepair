@@ -14,7 +14,7 @@
 #   - 存在 tests/<过滤>.rs 时,只运行这一个集成测试文件(如 engine_load);
 #   - 否则作为测试名子串,在全部测试中匹配(如 gate_、db_key_)。
 # 过滤之后的参数原样传给测试程序(如 --ignored、--nocapture)。
-# 一个测试也没有实际运行时算失败(被忽略的不算运行),以免写错过滤却当成通过。
+# 一个测试也没有实际运行时算失败(被忽略的不算运行),以免写错过滤却当成通过;测试程序中途崩溃也算失败。
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -73,7 +73,14 @@ docker=(docker run --rm --init \
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 "${docker[@]}" | tee "$log"
-# 每个测试程序输出一行 "test result: ok. 4 passed; 0 failed; 5 ignored; ..."。
+# 每个测试程序开头输出 "running 9 tests",结尾输出 "test result: ok. 4 passed; 0 failed; 5 ignored; ..."。
+# 测试程序在引擎中崩溃时,Wine 仍可能返回 0,只能从缺少结尾看出来。
+started=$(grep -Ec '^running [0-9]+ tests?' "$log" || true)
+finished=$(grep -c '^test result:' "$log" || true)
+if [ "$started" != "$finished" ]; then
+  echo "有测试程序中途崩溃:启动了 $started 个,只有 $finished 个运行完" >&2
+  exit 1
+fi
 if ! grep -Eq '^test result: .* [1-9][0-9]* passed;' "$log"; then
   echo "没有运行任何测试,请检查过滤条件" >&2
   exit 1
