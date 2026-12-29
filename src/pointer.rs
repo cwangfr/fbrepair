@@ -227,6 +227,10 @@ impl Names {
         first.into_iter().chain(self.more[from..].iter().take_while(move |m| m.0 == page).map(|m| m.1))
     }
 
+    pub fn is_free(&self, page: u32) -> bool {
+        self.free.contains(page)
+    }
+
     /// 已经释放、但内容还留在文件中的页:空闲页清单说它空闲,并且没有登记在这张表的目录中。
     /// 删除表时,它的数据页原样留着。
     pub fn released(&self, relation: u16, page: u32) -> bool {

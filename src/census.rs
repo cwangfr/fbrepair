@@ -98,7 +98,7 @@ pub struct View {
     /// 引擎先写事务页,再增大文件头中的编号,所以没有损坏时不会这样,不管在什么时候中断。
     stale: Vec<bool>,
     /// 比 `last` 更大的编号,只有小于它的才可信:从 `last` 所在的事务页往后,一页接一页都读得出来,
-    /// 而且正是前一页记着的下一页。
+    /// 而且正是前一页记着的下一页。前一页没有记着下一页时,可能只是较早的内容,别的事务页也没有提到它就行。
     ///
     /// 事务页的序号写错时,后面会又出现一页。照着那里的编号改文件头,引擎可能再也打不开。
     end: u32,
@@ -143,8 +143,8 @@ impl View {
         let per_page = (u32::from(page_size) - BITS_START as u32) * 4;
         let mut view = View { page_size, oldest, active, last, ..View::default() };
         let mut sequence = places.keys().next().copied();
-        // 前一个读得出来的事务页记着的下一页。
-        let mut follows = 0;
+        // 读得出来的事务页:序号,在哪一页,记着的下一页。
+        let mut chain: Vec<(u32, u32, u32)> = Vec::new();
         while let Some(s) = sequence {
             // 序号来自文件,可能是乱的,但事务编号不超过 2^31,所以序号也有上限。
             if s > i32::MAX as u32 / per_page {
@@ -166,13 +166,24 @@ impl View {
                 bits.try_reserve_exact(page.len() - BITS_START).map_err(out_of_memory)?;
                 bits.extend_from_slice(&page[BITS_START..]);
                 view.tips[index] = bits;
-                // 引擎先在前一页中写好下一页,再写 `RDB$PAGES`。
-                if s == last / per_page || view.end == s * per_page && follows == place {
-                    view.end = (s + 1) * per_page;
-                }
-                follows = next;
+                push(&mut chain, (s, place, next))?;
             }
             sequence = places.range(s + 1..).next().map(|p| *p.0);
+        }
+        // 引擎先在前一页中写好下一页,再写 `RDB$PAGES`。
+        let named = |place| chain.iter().any(|&(_, _, next)| next == place);
+        let first = chain.partition_point(|&(s, ..)| s < last / per_page);
+        let mut before = None;
+        for &(s, place, next) in &chain[first..] {
+            let follows = match before {
+                None => s == last / per_page,
+                Some((b, n)) => s == b + 1 && (n == place || n == 0 && !named(place)),
+            };
+            if !follows {
+                break;
+            }
+            view.end = (s + 1) * per_page;
+            before = Some((s, next));
         }
         view.find_stale();
         Ok(view)
@@ -403,6 +414,13 @@ pub struct Census {
     pub states_damaged: bool,
     /// 文件头是旧的时,最后一个事务应当是哪个。没有损坏时为 0。见 [`renew_header`]。
     pub newest: u32,
+    /// 各表(包括系统表)的记录中,比改正之后的 [`HDR_LAST`] 还大的事务编号,最小的一个。没有损坏时为空。
+    ///
+    /// 引擎在副本中用到这个编号时,那个事务没有提交过的内容就成了已提交的。
+    pub beyond: BTreeMap<u16, u32>,
+    /// 空闲页清单说正在使用、却没有类型的页数:多半是清零了,其中可能有数据页。中断的写入也会留下这样的页。
+    /// 不包括损坏了的指针页。
+    pub blank: u64,
     /// 各表的目录,以及其中与数据页不一致的地方。
     pub directory: Directory,
     /// 没能清点的原因。
@@ -461,6 +479,14 @@ pub fn renew_header(f: &mut (impl Write + Seek), census: &Census) -> io::Result<
         f.flush()?;
     }
     Ok(())
+}
+
+/// 引擎已经用到了哪个事务编号。
+pub fn last_transaction(f: &mut (impl Read + Seek)) -> io::Result<u32> {
+    let mut last = [0; 4];
+    f.seek(SeekFrom::Start(HDR_LAST as u64))?;
+    f.read_exact(&mut last)?;
+    Ok(u32::from_le_bytes(last))
 }
 
 /// 内存不足不算错误,记下原因。
@@ -532,9 +558,18 @@ impl Counter {
     /// 扫描到第 `number` 页。只会因为内存不足而失败。
     fn see(&mut self, number: u32, page: &[u8]) -> io::Result<()> {
         let p = listed_page(page, number);
+        self.found.blank += u64::from(page[0] == 0 && !self.names.is_free(number) && !self.lost_places.contains(&number));
+        // BLOB 的开头不是事务编号,是页号。
+        let mut beyond = None;
         if page[0] == PAGE_TYPE_DATA {
-            let last = rows(page).map(|r| long(page, r.start)).filter(|&t| self.view.is_later(t)).max();
-            self.found.newest = self.found.newest.max(last.unwrap_or(0));
+            let numbers = rows(page).filter(|r| word(page, r.start + 10) & (BLOB | FRAGMENT) == 0).map(|r| long(page, r.start));
+            for t in numbers.filter(|&t| t > self.view.last) {
+                if self.view.is_later(t) {
+                    self.found.newest = self.found.newest.max(t);
+                } else {
+                    beyond = Some(beyond.map_or(t, |b: u32| b.min(t)));
+                }
+            }
         }
         let (mut right, mut wrong) = (false, false);
         for slot in self.names.of(number) {
@@ -552,6 +587,9 @@ impl Counter {
         }
         if self.names.released(p.relation, number) {
             return Ok(());
+        }
+        if let Some(t) = beyond {
+            self.found.beyond.entry(p.relation).and_modify(|b| *b = t.min(*b)).or_insert(t);
         }
         if p.relation < FIRST_USER_TABLE {
             // 系统表的目录没有读,没有释放的页都算登记了。
@@ -1299,20 +1337,79 @@ pub(crate) mod tests {
         f.data(8, 128, &[(5, 0), (PER_TIP + 7, 0), (PER_TIP + 9, 0)]);
         // 紧接着的一页可信。
         assert_eq!((f.census().newest, f.counts(), f.census().unknown), (PER_TIP + 9, (2, 0), [(128, 1)].into()));
-        // 第二页的序号错了:后面隔了几页,或者前一页说后面没有了。
-        for sequence in [3, 1] {
-            let mut f = f.clone();
-            put(f.page(4), 16, &0u32.to_le_bytes());
-            f.claim(5, RDB_PAGES, PAGE_TYPE_TIP, sequence);
-            let moved = sequence * PER_TIP;
-            f.data(8, 128, &[(5, 0), (moved + 7, 0), (moved + 9, 0)]);
-            assert_eq!((f.census().newest, f.counts(), f.census().unknown), (0, (1, 0), [(128, 2)].into()), "{sequence}");
+        // 第一页是较早的内容,那时后面还没有:第二页没有别的页提到,仍然可信。
+        put(f.page(4), 16, &0u32.to_le_bytes());
+        f.claim(5, RDB_PAGES, PAGE_TYPE_TIP, 1);
+        assert_eq!((f.census().newest, f.counts()), (PER_TIP + 9, (2, 0)));
+        let unknown = |f: &Fake| {
+            assert_eq!((f.census().newest, f.counts(), f.census().unknown), (0, (1, 0), [(128, 2)].into()));
             assert!(f.census().states_damaged);
-        }
+        };
+        // 第一页说后面是另一页。
+        let mut g = f.clone();
+        put(g.page(4), 16, &9u32.to_le_bytes());
+        unknown(&g);
+        // 第二页其实在另一页之后。
+        let mut g = f.clone();
+        g.page(9)[0] = PAGE_TYPE_TIP;
+        put(g.page(9), 16, &5u32.to_le_bytes());
+        g.claim(9, RDB_PAGES, PAGE_TYPE_TIP, 4);
+        unknown(&g);
+        // 第二页的序号错了,后面隔了几页。
+        let mut g = f.clone();
+        g.claim(5, RDB_PAGES, PAGE_TYPE_TIP, 3);
+        g.data(8, 128, &[(5, 0), (3 * PER_TIP + 7, 0), (3 * PER_TIP + 9, 0)]);
+        unknown(&g);
         // 最后的编号自己所在的一页读不出来。
+        put(f.page(4), 16, &5u32.to_le_bytes());
         f.claim(5, RDB_PAGES, PAGE_TYPE_TIP, 1);
         f.page(4)[0] = 0;
         assert_eq!((f.census().newest, f.census().unknown), (0, [(128, 3)].into()));
+    }
+
+    /// BLOB 的开头是它的第一页的页号,不是事务编号。
+    #[test]
+    fn page_numbers_of_blobs_are_not_transactions() {
+        let mut f = Fake::new(20, 10);
+        f.state(5, 3);
+        f.data(8, 128, &[(5, 0), (2000, BLOB), (PER_TIP * 5, BLOB)]);
+        let c = f.census();
+        assert_eq!((c.newest, c.states_damaged, c.unknown, c.beyond), (0, false, Counts::new(), BTreeMap::new()));
+    }
+
+    /// 各表中无法判断、引擎却可能再次用到的编号,最小的一个。
+    #[test]
+    fn numbers_the_engine_may_use_again_are_kept() {
+        let mut f = Fake::new(20, 12);
+        f.state(5, 3);
+        f.page(5)[0] = 0;
+        // 旧版本和系统表中的也算;已释放的页不算;可信的编号由文件头改正,不会再用。
+        f.data(8, 128, &[(5, 0), (30, 0), (PER_TIP + 9, 0), (PER_TIP + 7, 2)]);
+        f.data(9, 6, &[(PER_TIP + 3, 0)]);
+        f.data(10, 129, &[(PER_TIP + 1, 0)]);
+        f.free(10);
+        let c = f.census();
+        assert_eq!((c.newest, &c.beyond), (30, &[(6, PER_TIP + 3), (128, PER_TIP + 7)].into()));
+        for (last, expected) in [(PER_TIP + 2, false), (PER_TIP + 3, true)] {
+            put(f.page(0), HDR_LAST, &last.to_le_bytes());
+            assert_eq!(last_transaction(&mut Cursor::new(&f.0)).unwrap(), last);
+            assert_eq!(c.beyond.values().any(|&n| last >= n), expected);
+        }
+    }
+
+    /// 清零了的页。指针页的位置是知道的,那里不会是数据页。
+    #[test]
+    fn blank_pages_in_use_are_counted() {
+        let mut f = Fake::new(20, 14);
+        f.state(5, 3);
+        f.data(8, 128, &[(5, 0)]);
+        let blank = f.census().blank;
+        f.page(8).fill(0);
+        assert_eq!(f.census().blank, blank + 1);
+        f.free(8);
+        assert_eq!(f.census().blank, blank);
+        f.claim(9, 128, PAGE_TYPE_POINTER, 0);
+        assert_eq!(f.census().blank, blank - 1);
     }
 
     /// 找不到旧版本,不能当作从来没有过这条记录。

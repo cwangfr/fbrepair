@@ -94,7 +94,7 @@ fn check(path: &Path, page_size: u16, label: &str) {
     let census = census(&mut Cursor::new(&bytes), page_size).unwrap();
     assert_eq!(census.failed, None, "{label}");
     // 无论在什么时候中断,事务的状态都读得出来,文件头也不用改。
-    assert!(!census.states_damaged && census.newest == 0 && census.unknown.is_empty(), "{label}: {census:?}");
+    assert!(!census.states_damaged && census.newest == 0 && census.unknown.is_empty() && census.beyond.is_empty(), "{label}: {census:?}");
     // 目录没有损坏时,一个字节也不能改。
     let mut copy = Cursor::new(bytes.clone());
     let (rebuilt, skipped) = rebuild(&mut copy, &census).unwrap();

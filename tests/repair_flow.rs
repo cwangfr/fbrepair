@@ -11,6 +11,7 @@ use std::{
     io::Cursor,
     path::Path,
     os::windows::fs::OpenOptionsExt,
+    panic::{catch_unwind, AssertUnwindSafe},
     process::{Child, Command, Stdio},
     sync::{Mutex, PoisonError},
     thread::sleep,
@@ -21,7 +22,7 @@ use common::{
     corrupt::{damage_directory, endless_loop, hide_data_page, inflict, Damage, Raw},
     fixture::{self, build, directories, tables, FixtureOpts},
     engine, open,
-    states::{small_cache, states, FILL},
+    states::{edge, small_cache, states, FILL},
     Dir,
 };
 use fbrepair::{
@@ -159,6 +160,27 @@ fn entries_and_data(how: &str, dir: &Path) {
     put(&path, &raw, page, &vec![0; raw.page_size]);
 }
 
+/// 表 T 的指针页中有许多项变成了空的。
+fn empty_entries(data: bool, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let db = create(&engine().1, path.to_str().unwrap(), "SYSDBA", 4096, 3).unwrap();
+    for sql in ["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "CREATE TABLE K (ID INTEGER)", &FILL.replace("20000", "9000")] {
+        db.exec(sql).unwrap();
+    }
+    db.close().unwrap();
+    fs::copy(&path, dir.join("good.fdb")).unwrap();
+    let raw = Raw::read(&path);
+    let pointer = raw.pointer_pages(128)[0];
+    let mut content = raw.page(pointer).to_vec();
+    content[512..1024].fill(0);
+    put(&path, &raw, pointer, &content);
+    if data {
+        // 第 512 字节是第 120 项。
+        let page = raw.data_pages(128).into_iter().find(|&p| raw.sequence(p) == 150).unwrap();
+        put(&path, &raw, page, &vec![0; raw.page_size]);
+    }
+}
+
 /// 大量写入时中断,写了一半的页留在文件中,没有指针页指向它们。之后继续使用,清理也去不掉。
 ///
 /// `killed_pointer`:之后这张表的指针页又损坏了。那些页中还有 BLOB,清理之后引擎不再看它们的事务有没有提交。
@@ -288,6 +310,9 @@ fn make(kind: &str, dir: &Path) {
         _ if kind.starts_with("dir_") => return directory(kind, dir),
         _ if kind.starts_with("data_and_") => return entries_and_data(&kind[9..], dir),
         _ if kind.starts_with("state_") => return states(kind, dir),
+        _ if kind.starts_with("edge_") => return edge(kind, dir),
+        // 一个扇区清零:指针页中的许多项都空了。`sector_and_data`:原来登记在那里的一个数据页也清零。
+        "sector" | "sector_and_data" => return empty_entries(kind == "sector_and_data", dir),
         "rich1" => return fixture::rich(1, dir),
         "rich3" => return fixture::rich(3, dir),
         _ => {}
@@ -355,6 +380,14 @@ fn make(kind: &str, dir: &Path) {
     };
     let damage = match kind {
         "used_nbackup" => return exec(&["ALTER DATABASE BEGIN BACKUP", "ALTER DATABASE END BACKUP"]),
+        // 很长的 BLOB 分成多页存放,它的开头是页号,比事务编号大。
+        "long_blobs" => {
+            return exec(&[
+                "CREATE TABLE L (ID INTEGER, B BLOB)",
+                "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 200) DO BEGIN \
+                 INSERT INTO L VALUES (:I, LPAD('', 30000, 'picture ' || :I)); I = I + 1; END END",
+            ])
+        }
         "difference_file" => {
             return exec(&[&format!("ALTER DATABASE ADD DIFFERENCE FILE '{}'", dir.join("D.DLT").display())])
         }
@@ -1074,4 +1107,92 @@ fn numbers_behind_a_gap_do_not_change_the_header() {
         assert_eq!((run.lost, run.extra), (Some(0), 0), "{kind}\n{}", run.text);
         assert!(!run.text.contains("文件头"), "{kind}\n{}", run.text);
     }
+}
+
+/// 逐个检查,最后一起列出没有通过的。
+fn each(kinds: &[&str], check: impl Fn(&str)) {
+    let failed: Vec<_> = kinds.iter().filter(|k| catch_unwind(AssertUnwindSafe(|| check(k))).is_err()).collect();
+    assert!(failed.is_empty(), "没有通过: {failed:?}");
+}
+
+const MAYBE: &str = "无法判断是否保存过,其中一部分可能已进入新库,请核对";
+
+/// 文件头和第一个事务页都是旧的,编号刚好跨到第二页:第二页完好,接得上,所以没有提交的一条也不会回来。
+#[test]
+fn a_sound_page_behind_an_old_one_is_believed() {
+    each(&["edge_16302_old_ok_16322_insert", "edge_16257_old_ok_16322_insert_rows", "edge_16302_old_old_16322_insert",
+        "edge_12000_old_ok_16322_update", "edge_16302_old_ok_16322_delete"], |kind| {
+        let run = case(kind, "Partial", &[]);
+        // 旧的一页中,提交过的那条记录也无法判断。
+        let unknown = usize::from(kind.ends_with("rows"));
+        assert_eq!((run.lost, run.unknown("K"), run.extra), (Some(unknown), unknown, 0), "{kind}\n{}", run.text);
+        assert!(!run.text.contains("可能已进入新库"), "{kind}\n{}", run.text);
+    });
+}
+
+/// 第二个事务页读不出来,或者接不上,而引擎又用到了那里的编号:没有提交的内容可能进来了,必须说明。
+#[test]
+fn reused_numbers_are_told() {
+    each(&["edge_16302_cur_zero_16322_insert", "edge_16302_old_zero_16322_insert", "edge_16257_cur_zero_16322_update",
+        "edge_16302_cur_zero_16309_delete", "edge_12000_cur_zero_16322_insert"], |kind| {
+        let run = make_and_repair(kind, "");
+        assert!(run.code == 1 && run.line("T").contains(MAYBE), "{kind}\n{}", run.text);
+        assert!(!run.text.contains("没有放入新库") && !run.text.contains("已找回"), "{kind}\n{}", run.text);
+    });
+}
+
+/// 同上,但是引擎没有用到那些编号,没有提交的内容确实没有进来。
+#[test]
+fn numbers_not_reached_keep_rows_out() {
+    each(&["edge_16302_cur_zero_17500_insert", "edge_12000_old_zero_16322_insert", "edge_16302_cur_zero_17500_update_pointer"], |kind| {
+        let run = make_and_repair(kind, "");
+        assert!(run.code == 1 && run.extra == 0 && run.line("T").contains(UNKNOWN), "{kind}\n{}", run.text);
+        assert!(!run.text.contains(MAYBE), "{kind}\n{}", run.text);
+    });
+}
+
+/// 不管编号怎样越过事务页的边界:没有提交的内容进来了,或者少了什么,一定说明。
+#[test]
+fn nothing_unsaved_comes_in_untold() {
+    let kinds = env::var("FBREPAIR_EDGE").unwrap_or(
+        "edge_16302_cur_lost_16322_insert,edge_16302_cur_zero_16322_insert_pointer,edge_16302_cur_zero_16312_delete".into(),
+    );
+    each(&kinds.split(',').collect::<Vec<_>>(), |kind| {
+        let run = make_and_repair(kind, "");
+        println!("边界 {kind}: 退出码 {},少了 {:?},多了 {},{}", run.code, run.tables, run.extra, run.line("T"));
+        if run.code == 2 {
+            return assert!(run.text.contains("修复失败"), "{kind}\n{}", run.text);
+        }
+        assert!(run.code == 1, "{kind}\n{}", run.text);
+        assert!(run.extra == 0 || run.text.contains(MAYBE), "{kind}\n{}", run.text);
+        for (table, &lost) in &run.tables {
+            let told = run.line(table).contains(MAYBE) || run.unknown(table) + run.fewer(table) >= lost;
+            assert!(told, "{kind}: 表 {table} 少了 {lost} 条\n{}", run.text);
+        }
+    });
+}
+
+/// 没有提交的只是表的定义:各表的记录都没有问题,也要说明。
+#[test]
+fn unknown_definitions_are_told() {
+    each(&["edge_16302_cur_zero_16312_create", "edge_16302_cur_zero_17500_create"], |kind| {
+        let run = make_and_repair(kind, "");
+        let told = run.text.contains("有些表的定义等内容无法判断是否保存过,其中一部分可能已进入新库,请核对");
+        assert!(run.code == 1 && told == kind.contains("16312"), "{kind}\n{}", run.text);
+    });
+}
+
+/// 原来就是空的项,与它的数据页一起损坏的项,看上去一样。文件中有清零了的页时,就不能说全部找回。
+#[test]
+fn empty_entries_with_a_blank_page_are_not_called_recovered() {
+    let run = case("sector", "Partial", &[]);
+    assert!(run.lost == Some(0) && run.line("T").contains(FOUND), "{}", run.text);
+    let run = case("sector_and_data", "Partial", &[]);
+    assert!(run.lost > Some(0) && run.line("T").contains(REBUILT) && !run.text.contains(FOUND), "{}", run.text);
+}
+
+/// BLOB 的开头不是事务编号。
+#[test]
+fn long_blobs_do_not_change_the_header() {
+    case("long_blobs", "Healthy", &["没有发现损坏"]);
 }

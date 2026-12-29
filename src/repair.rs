@@ -43,14 +43,14 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    census::{census, renew_header, Census},
+    census::{census, last_transaction, renew_header, Census},
     fb::{
         consts::*,
         db::{attach, create, sweep, AttachOpts, Db, ErrCounts, Value},
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
-    pointer::{rebuild, Rebuilt},
+    pointer::{rebuild, Rebuilt, FIRST_USER_TABLE},
     runtime::{cleanup_stale, wide, Runtime},
     salvage::{salvage, write_index, Salvage, TableSalvage, REJECTED},
 };
@@ -546,6 +546,14 @@ struct Snapshot {
     unlinked: BTreeMap<String, i64>,
     /// 只用于原库。不知道有没有提交过的记录数,不算丢失。没有时不在其中。
     unknown: BTreeMap<String, i64>,
+    /// 只用于原库。其中不能确定的事务编号,最小的一个。见 [`Census::beyond`]。
+    beyond: BTreeMap<String, u32>,
+    /// 同上,在系统表中的。
+    definitions: Option<u32>,
+    /// 只用于原库。没能清点,不知道有哪些编号。
+    unchecked: bool,
+    /// 只用于原库。文件中有清零了的页。
+    blank: bool,
     /// `rows` 中重复读出的,或者从别的表读出的。没有时不在其中。
     repeated: BTreeMap<String, i64>,
     /// 只用于原库。目录(指针页)损坏的表。
@@ -589,6 +597,8 @@ struct Candidate {
     /// 由逐表抢救得到。
     salvage: Option<Salvage>,
     directories: Directories,
+    /// 引擎在副本中用到了哪个事务编号。
+    last: u32,
 }
 
 /// 逐表抢救之前改正目录(指针页)的结果。
@@ -640,7 +650,12 @@ impl Candidate {
             })
     }
 
-    /// 不知道有没有提交过、所以没有放进新库的记录数。
+    /// 引擎有没有用到这张表的记录中不能确定的编号。用到了,没有提交过的内容可能已经进入新库。
+    fn reached(&self, base: &Snapshot, table: &str) -> bool {
+        base.unchecked || base.beyond.get(table).is_some_and(|&n| self.last >= n)
+    }
+
+    /// 不知道有没有提交过的记录数。
     fn unknown(&self, base: &Snapshot, table: &str) -> i64 {
         let salvaged = self.salvaged(table).map_or(0, |t| t.unknown as i64);
         base.unknown.get(table).copied().unwrap_or(0).max(salvaged)
@@ -660,7 +675,8 @@ impl Candidate {
             && self.salvaged(table).is_some_and(|t| t.unreadable + t.hidden + t.rejected + t.incomplete == 0)
             && self.snap.distinct(table).is_some_and(|m| m >= expected);
         // 指针页损坏时,旁边的数据页常常也损坏了,而且看不出来。清空了的项也可能是这样。
-        let uncertain = rebuilt.pages + rebuilt.gaps > 0;
+        // 原来就空着的项看不出来,但文件中有清零了的页时,也可能是这样。
+        let uncertain = rebuilt.pages + rebuilt.gaps > 0 || base.blank;
         match () {
             _ if !whole && uncertain => "。目录损坏,已重建,但有内容没有找回;如果还有数据页损坏,其中的记录无法计数",
             _ if !whole => "。目录损坏,已重建,但有内容没有找回",
@@ -913,6 +929,10 @@ impl Ctx<'_> {
         base.unlinked = by_table(&base, &census.unlinked);
         base.unknown = by_table(&base, &census.unknown);
         base.repeated = by_table(&base, &census.repeated);
+        base.beyond = census.beyond.iter().filter_map(|(&id, &n)| Some((table_name(&base, id)?, n))).collect();
+        base.definitions = census.beyond.range(..FIRST_USER_TABLE).map(|(_, &n)| n).min();
+        base.unchecked = census.failed.is_some();
+        base.blank = census.blank > 0;
         base.damaged = census.directory.damaged().iter().filter_map(|&id| table_name(&base, id)).collect();
         base.blobs_lost = census.blobs_lost.iter().filter_map(|&id| table_name(&base, id)).collect();
         if base.info.as_ref().is_some_and(|i| i["shadow"] == true) {
@@ -1011,7 +1031,7 @@ impl Ctx<'_> {
         // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
         let direct = !best.mended && best.salvage.is_none();
         let hidden: i64 = base.rows.keys().map(|t| base.hidden(t)).sum();
-        let states = base.unknown.is_empty() && !census.states_damaged && census.newest == 0;
+        let states = base.unknown.is_empty() && census.beyond.is_empty() && !census.states_damaged && census.newest == 0;
         let whole = hidden == 0 && states && base.damaged.is_empty() && base.blobs_lost.is_empty() && best.complete(&base)
             && best.failed_indexes.is_empty() && clean && direct && !system;
         let status = match errors {
@@ -1036,7 +1056,7 @@ impl Ctx<'_> {
             notes.push("有些记录还在文件中,但因损坏已经找不到,数目见下面各表。存放在同一位置的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
         notes.extend(best.directory_notes(&base));
-        notes.extend(states_note(&census, &base));
+        notes.extend(states_note(&census, &base, &best));
         notes.extend(unchecked(&census));
         notes.extend(unfinished(errors, &base, &census));
         if best.mended {
@@ -1127,6 +1147,7 @@ impl Ctx<'_> {
         let mut accepted = self.accept(fdb, base, mended, None)?;
         if let Some(c) = &mut accepted {
             c.snap.repeated = repeated;
+            c.last = self.last_used(work);
         }
         Ok(accepted)
     }
@@ -1181,7 +1202,8 @@ impl Ctx<'_> {
         match salvage(self, dir, &work, &new, &owner)? {
             Some(salvage) => {
                 let accepted = self.accept(&new, base, false, Some(salvage))?;
-                Ok(accepted.map(|c| Candidate { directories, ..c }))
+                let last = self.last_used(&work);
+                Ok(accepted.map(|c| Candidate { directories, last, ..c }))
             }
             None => Ok(None),
         }
@@ -1208,7 +1230,14 @@ impl Ctx<'_> {
         if snap.info.is_none() {
             return Ok(None);
         }
-        Ok(Some(Candidate { path: fdb.into(), snap, failed_indexes, mended, salvage, directories: Directories::default() }))
+        Ok(Some(Candidate { path: fdb.into(), snap, failed_indexes, mended, salvage, directories: Directories::default(), last: 0 }))
+    }
+
+    /// 引擎用完副本之后,最后的事务编号。读不出来时当作什么编号都用到了。
+    fn last_used(&mut self, work: &str) -> u32 {
+        let last = File::open(work).and_then(|mut f| last_transaction(&mut f));
+        self.note(&format!("副本中最后的事务编号: {last:?}"));
+        last.unwrap_or(u32::MAX)
     }
 
     /// 某一步失败后调用:如果是因为磁盘写满,就不必再试别的方法。
@@ -1477,7 +1506,7 @@ fn unchecked(census: &Census) -> Option<String> {
 }
 
 /// 记录事务状态的地方有损坏时的说明。
-fn states_note(census: &Census, base: &Snapshot) -> Option<String> {
+fn states_note(census: &Census, base: &Snapshot, best: &Candidate) -> Option<String> {
     let mut parts = Vec::new();
     if census.newest > 0 {
         parts.push("数据库的文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动");
@@ -1486,7 +1515,14 @@ fn states_note(census: &Census, base: &Snapshot) -> Option<String> {
         parts.push("数据库中记录每次保存有没有完成的地方有损坏");
     }
     if !census.unknown.is_empty() {
-        parts.push("有些记录无法判断是否保存过,没有放入新库,数目见下面各表");
+        parts.push(if base.unknown.keys().any(|t| best.reached(base, t)) {
+            "有些记录无法判断是否保存过,其中一部分可能已进入新库,请核对,数目见下面各表"
+        } else {
+            "有些记录无法判断是否保存过,没有放入新库,数目见下面各表"
+        });
+    }
+    if base.definitions.is_some_and(|n| best.last >= n) {
+        parts.push("有些表的定义等内容无法判断是否保存过,其中一部分可能已进入新库,请核对");
     }
     // 建表有没有完成也可能无法判断,这时引擎不知道有这张表。
     let known = |id: &u16| base.info.is_none() || table_name(base, *id).is_some();
@@ -1556,6 +1592,7 @@ fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Can
         let unread = best.salvaged(table).is_some_and(|t| t.hidden > 0);
         let unknown = match best.unknown(base, table) {
             0 => String::new(),
+            n if best.reached(base, table) => format!(";另有 {n} 条记录或修改无法判断是否保存过,其中一部分可能已进入新库,请核对"),
             n => format!(";另有 {n} 条记录或修改无法判断是否保存过,没有放入新库"),
         };
         // 不体现在记录数上的情况,有一样就不能说一致。
@@ -1647,7 +1684,7 @@ mod tests {
     fn candidate(rows: i64, salvage: Option<Salvage>) -> Candidate {
         let snap = Snapshot { info: Some(Json::Null), rows: [("T".to_owned(), Some(rows))].into(), ..Default::default() };
         let directories = Directories::default();
-        Candidate { path: PathBuf::new(), snap, failed_indexes: Vec::new(), mended: salvage.is_none(), salvage, directories }
+        Candidate { path: PathBuf::new(), snap, failed_indexes: Vec::new(), mended: salvage.is_none(), salvage, directories, last: 0 }
     }
 
     #[test]
@@ -1697,6 +1734,7 @@ mod tests {
         assert_eq!(sentence(|_, _| ()), FOUND);
         assert!(sentence(|c, _| c.directories.rebuilt.get_mut("T").unwrap().pages = 1).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
         assert!(sentence(|c, _| c.directories.rebuilt.get_mut("T").unwrap().gaps = 1).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
+        assert!(sentence(|_, base| base.blank = true).ends_with("都已救回;如果还有数据页损坏,其中的记录无法计数"));
         let losses: [fn(&mut Candidate, &mut Snapshot); 6] = [
             |c, _| c.directories.rebuilt.get_mut("T").unwrap().left = 1,
             |c, _| c.salvage.as_mut().unwrap().tables[0].incomplete = 1,
@@ -1723,14 +1761,30 @@ mod tests {
         let text = report(Status::Partial, &base, None, &copied, &[]);
         assert!(text.contains("表 T:原有 100 条,修复后 100 条;另有 17 条记录或修改无法判断是否保存过,没有放入新库\n"), "{text}");
         assert!(text.contains("记录数一致的表:0 个"), "{text}");
+        // 引擎用到了那些编号,或者没能清点:可能已经进来了。
+        let maybe = ";另有 17 条记录或修改无法判断是否保存过,其中一部分可能已进入新库,请核对\n";
+        let reached = Candidate { last: 500, ..candidate(104, None) };
+        for (number, told) in [(499, true), (500, true), (501, false)] {
+            let base = Snapshot { beyond: [("T".to_owned(), number)].into(), ..base.clone() };
+            let text = report(Status::Partial, &base, None, &reached, &[]);
+            assert!(text.contains(maybe) == told && text.contains("没有放入新库") != told, "{text}");
+        }
+        let text = report(Status::Partial, &Snapshot { unchecked: true, ..base.clone() }, None, &copied, &[]);
+        assert!(text.contains(maybe), "{text}");
         let unreadable = Snapshot { rows: [("T".to_owned(), None)].into(), live: BTreeMap::new(), ..base.clone() };
         let text = report(Status::Partial, &unreadable, None, &candidate(0, None), &[]);
         assert!(text.contains("可能有丢失;另有 17 条") && !text.contains("至少少"), "{text}");
         let census = Census { unknown: [(128, 17)].into(), states_damaged: true, newest: 9, ..Default::default() };
-        assert!(states_note(&census, &base).unwrap().contains("文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动") && states_note(&Census::default(), &base).is_none());
+        let note = |census: &Census, base: &Snapshot| states_note(census, base, &reached);
+        assert!(note(&census, &base).unwrap().contains("文件头与各次保存的记录对不上,已在副本中调整,原文件没有改动") && note(&Census::default(), &base).is_none());
+        assert!(note(&census, &base).unwrap().contains("没有放入新库"));
+        let beyond = Snapshot { beyond: [("T".to_owned(), 500)].into(), ..base.clone() };
+        assert!(note(&census, &beyond).unwrap().contains("有些记录无法判断是否保存过,其中一部分可能已进入新库,请核对"));
+        let definitions = |n| note(&Census::default(), &Snapshot { definitions: Some(n), ..base.clone() });
+        assert!(definitions(500).unwrap().contains("表的定义") && definitions(501).is_none());
         // 引擎不知道的表。
         let base = Snapshot { info: Some(json!({ "tables": ["A"], "ids": [129] })), ..Default::default() };
-        assert!(states_note(&census, &base).unwrap().contains("另有 17 条记录所属的表找不到了"));
+        assert!(note(&census, &base).unwrap().contains("另有 17 条记录所属的表找不到了"));
     }
 
     /// 记录数相同时,重建过目录的一份更好:前两级可能悄悄丢了 BLOB。除非它缺少别的内容。

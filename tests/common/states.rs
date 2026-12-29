@@ -214,3 +214,94 @@ pub fn states(kind: &str, dir: &Path) {
         damage_directory(&path, 128, 129, "zeroed0");
     }
 }
+
+/// `edge_文件头_第一页_第二页_中断的编号_操作[_pointer|_rows]`:页大小 4096,T 有 1200 条已提交的记录,都很早;之后编号跨过了第一个
+/// 事务页(到 16303 为止),然后一次写入中断了。
+///
+/// 文件头中最后的编号换成较小的。第一个事务页:`cur` 完好,`old` 是较早的内容,那时还没有下一页。
+/// 第二个:`ok` 完好,`zero` 清零,`old` 是中断之前的内容,`lost` 是 `RDB$PAGES` 中它的序号变成了 101。
+/// `rows`:第一个事务页快用完时提交过一条记录,所以看得出文件头是旧的。
+pub fn edge(kind: &str, dir: &Path) {
+    let parts: Vec<&str> = kind.split('_').collect();
+    let (header, killed) = (parts[1].parse::<u32>().unwrap(), parts[4].parse::<u32>().unwrap());
+    let path = dir.join("DATA.FDB");
+    let text = path.to_str().unwrap();
+    let db = create(&engine().1, text, "SYSDBA", 4096, 3).unwrap();
+    for sql in ["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "CREATE TABLE K (ID INTEGER)", &FILL.replace("20000", "1200")] {
+        db.exec(sql).unwrap();
+    }
+    // 读一遍这张表,缓存中没有提交的内容就都写进文件。
+    db.exec("CREATE TABLE Z (ID INTEGER, S VARCHAR(80))").unwrap();
+    db.exec(&FILL.replace("20000", "9000").replace("INTO T", "INTO Z")).unwrap();
+    db.close().unwrap();
+    small_cache(&path);
+    let copy = |name: &str| {
+        let to = dir.join(name);
+        fs::copy(&path, &to).unwrap();
+        to
+    };
+    let db = open(text);
+    use_numbers(&db, header.min(16_240) - 40);
+    db.close().unwrap();
+    let first = copy("FIRST.FDB");
+    let db = open(text);
+    if parts.contains(&"rows") {
+        use_numbers(&db, 16_301);
+        db.exec("INSERT INTO K VALUES (0)").unwrap();
+    }
+    use_numbers(&db, 16_306);
+    db.close().unwrap();
+    let second = copy("SECOND.FDB");
+    let db = open(text);
+    use_numbers(&db, killed - 1);
+    let tx = db.begin().unwrap();
+    assert_eq!(current(&tx), killed);
+    let sql = match parts[5] {
+        "insert" => FILL,
+        "update" => "UPDATE T SET S = 'never committed'",
+        "delete" => "DELETE FROM T",
+        // 只有系统表中有没有提交的内容。
+        "create" => "CREATE TABLE NEVER (ID INTEGER)",
+        other => panic!("{other}"),
+    };
+    tx.query(sql, &[]).unwrap();
+    if parts[5] != "insert" {
+        db.exec("INSERT INTO K VALUES (1)").unwrap();
+        db.query("SELECT COUNT(*) FROM Z", &[]).unwrap();
+    }
+    let cut = copy("CUT.FDB");
+    copy("good.fdb");
+    std::mem::forget(tx);
+    std::mem::forget(db);
+
+    let raw = Raw::read(&cut);
+    let tips = transaction_pages(&raw);
+    println!("事务页 {tips:?},文件头中的事务 {:?}", HEADER_TRANSACTIONS.map(|at| long(&raw.bytes, at)));
+    assert_eq!(tips.len(), 2);
+    let mut bytes = raw.bytes.clone();
+    let mut put = |page: u32, content: &[u8]| bytes[page as usize * raw.page_size..][..raw.page_size].copy_from_slice(content);
+    if parts[2] == "old" {
+        let old = Raw::read(&first);
+        assert_eq!(long(old.page(tips[0]), 16), 0);
+        put(tips[0], old.page(tips[0]));
+    }
+    match parts[3] {
+        "ok" => {}
+        "zero" => put(tips[1], &vec![0; raw.page_size]),
+        "old" => put(tips[1], Raw::read(&second).page(tips[1])),
+        "lost" => {
+            let at = sequence_of(&raw, tips[1]);
+            assert_eq!(bytes[at], 1);
+            bytes[at] = 101;
+        }
+        other => panic!("{other}"),
+    }
+    for at in HEADER_TRANSACTIONS {
+        let n = long(&raw.bytes, at).min(header);
+        bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    fs::write(&cut, bytes).unwrap();
+    if parts.contains(&"pointer") {
+        damage_directory(&cut, 128, 128, "zeroed0");
+    }
+}
