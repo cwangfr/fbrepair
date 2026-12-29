@@ -10,6 +10,10 @@ pub mod rawpage;
 #[cfg(windows)]
 pub mod fb;
 #[cfg(windows)]
+pub mod gui;
+#[cfg(windows)]
+pub mod repair;
+#[cfg(windows)]
 pub mod runtime;
 #[cfg(windows)]
 pub mod worker;

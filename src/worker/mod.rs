@@ -32,6 +32,7 @@ pub fn command_line() -> Option<Finished> {
     let args: Vec<_> = args.iter().map(|a| a.to_str().unwrap_or_default()).collect();
     match args[..] {
         ["--worker", "selftest"] => Some(finish(report_version())),
+        ["--worker", "repair", ref rest @ ..] => crate::repair::worker(rest),
         ["--worker", ..] => Some(Finished { text: format!("未知的任务: {args:?}"), code: 2 }),
         ["--selftest"] => Some(selftest()),
         _ => None,

@@ -98,6 +98,26 @@ pub fn attach<'f>(fb: &'f Fb, db: &str, o: &AttachOpts) -> Result<Db<'f>, FbErro
     Ok(db)
 }
 
+/// 清理数据库中不再需要的旧版本记录(sweep)。
+pub fn sweep(fb: &Fb, db: &str) -> Result<(), FbError> {
+    let path = database_path(db)?;
+    let mut dpb = Dpb::new("SYSDBA")?;
+    dpb.item(ISC_DPB_SWEEP, &[ISC_DPB_RECORDS])?;
+    let db = Db { fb, handle: Cell::new(0), dialect: 3, verified: false };
+    // SAFETY: 同 attach。清理在连接过程中完成。
+    fb.call(|status| unsafe {
+        (fb.api.isc_attach_database)(
+            status,
+            path.len() as i16,
+            path.as_ptr(),
+            db.handle.as_ptr(),
+            dpb.0.len() as i16,
+            dpb.0.as_ptr(),
+        )
+    })?;
+    db.close()
+}
+
 /// 新建数据库并连接。文件已存在时报错。
 pub fn create<'f>(fb: &'f Fb, path: &str, user: &str, page_size: u16, dialect: u8) -> Result<Db<'f>, FbError> {
     if dialect != 1 && dialect != 3 {

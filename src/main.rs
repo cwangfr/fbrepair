@@ -6,7 +6,6 @@ fn main() {
     #[cfg(windows)]
     match fbrepair::worker::command_line() {
         Some(finished) => finished.exit(),
-        // 界面完成之前,双击时显示自检结果。
-        None => fbrepair::worker::show(&fbrepair::worker::selftest()),
+        None => fbrepair::gui::run(),
     }
 }

@@ -57,6 +57,7 @@ pub const ISC_INFO_DB_SQL_DIALECT: u8 = 62;
 pub const ISC_DPB_VERSION1: u8 = 1;
 pub const ISC_DPB_PAGE_SIZE: u8 = 4;
 pub const ISC_DPB_VERIFY: u8 = 9;
+pub const ISC_DPB_SWEEP: u8 = 10;
 pub const ISC_DPB_NO_GARBAGE_COLLECT: u8 = 16;
 pub const ISC_DPB_USER_NAME: u8 = 28;
 pub const ISC_DPB_LC_CTYPE: u8 = 48;
