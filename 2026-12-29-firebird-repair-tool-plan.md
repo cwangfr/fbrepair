@@ -413,11 +413,32 @@ pub struct Salvage { pub tables:Vec<TableSalvage>, pub generators_guessed:Vec<St
 
 ### Task 10A: 重建指针页
 
-**Files:** Modify: `src/rawpage.rs`、`src/salvage.rs`、`tests/salvage.rs`、`tests/repair_flow.rs`
+指针页是一张表的数据页目录。目录损坏时数据页往往完好,引擎却看不到其中的记录。
 
-- [ ] **Step 1:** 写失败测试:单个指针页清零、多个指针页中的第 1 / 中间 / 最后一个清零(4096 和 8192),重建后逐表抢救的行 == expected;重建只改动坏页;正常库不做任何改动。`repair_flow` 的 `pointer` 样本一行不少。
-- [ ] **Step 2:** 只在级别 3 的副本上进行,在引擎打开副本之前。指针页的编号取自 `RDB$PAGES`(直接从页中解析,不经过引擎)和相邻指针页的 `ppg_next`;类型不对、表号不对或全 0 的页按数据页的 `(relation, sequence)` 重建。同一 `(relation, sequence)` 有多个数据页时,不猜测,放弃这张表的重建并写入日志。
-- [ ] **Step 3:** 结果仍最高 🟡。Expected: 全部 PASS。Commit。
+**Files:** Create: `src/pointer.rs`;Modify: `src/census.rs`、`src/salvage.rs`、`src/repair.rs`、`src/lib.rs`、`tests/common/corrupt.rs`、`tests/repair_flow.rs`、`tests/salvage.rs`
+
+**Interfaces:** Consumes: `census` 中的事务状态、已释放页和未登记页的判断,`rawpage` 的页解析。Produces:
+```rust
+// pointer.rs,不经过引擎,可在 Linux 编译和测试
+pub struct Rebuilt { pub relation:u16, pub pages:u32, pub slots:u32 }   // 重建的指针页数、改正的登记项数
+pub struct Skipped { pub relation:u16, pub reason:String }
+pub fn rebuild(f:&mut (impl Read+Write+Seek), census:&Census) -> io::Result<(Vec<Rebuilt>, Vec<Skipped>)>;
+```
+
+- [ ] **Step 1:** 写失败测试。各样本用 4096 和 8192 两种页大小;"完整"指修复后的行 == expected,且没有重复行:
+  - 单个指针页清零;多个指针页中的第一个、中间一个、最后一个清零;指针页被其他类型的页覆盖。
+  - 有效的指针页中:一项为空(`hidden_page`)、一项指向其他表的页、同一数据页登记两次、`ppg_count` 过小。
+  - 看不到的页上只有 BLOB 数据:BLOB 内容完整。
+  - 上述损坏与未提交的 UPDATE、DELETE 同时存在:被删改的行保持提交过的版本。
+  - 不得改动任何字节:正常库、删过大量记录、删表后重建、被中断的插入和 DROP TABLE。
+- [ ] **Step 2:** 只在级别 3 的副本上进行,在引擎打开副本之前;只处理用户表。每张表的指针页取自 `RDB$PAGES`(直接解析页面)和 `ppg_next` 链。应有的登记项由数据页自己的 `(relation, sequence)` 得出。
+  - 登记项为空、指向的页不属于这张表或序号不符:有对应的数据页时改正,没有则清空。
+  - 不登记已释放的页;未登记且没有有效记录或 BLOB 的页不处理(被中断的插入会留下这种页)。
+  - 两个数据页有相同的 `(relation, sequence)`:保留指针页已正确登记的那个;都没有登记时不猜测,放弃这张表并写入报告。
+  - `RDB$PAGES` 中找不到该表的指针页、指针页的位置无法确定时,放弃这张表并写入报告。
+- [ ] **Step 3:** 诊断时统计每张表被重复登记的数据页上的有效记录数。引擎会把这些记录读两次,所以比较级别 1、2、3 的结果时先减去它们,并在报告中写明采用的新库是否含有重复记录。
+- [ ] **Step 4:** 报告:重建后全部找回的表写"目录损坏,已重建,记录已找回";诊断的条数改写为"引擎读出 N 条,另有至少 H 条在文件中却找不到",重复登记时也不会写错。结果仍最高 🟡。
+- [ ] **Step 5:** `repair_flow` 的 `pointer`、`hidden_page`、`hidden_and_pointer` 样本一行不少;其他样本的丢失数不多于现在。Expected: 全部 PASS。Commit。
 
 ### Task 11: 校验与结果判定
 
