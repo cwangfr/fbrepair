@@ -201,6 +201,26 @@ fn make(kind: &str, dir: &Path) {
             run(&db, &["INSERT INTO R VALUES (1, 'a')", "INSERT INTO R VALUES (2, 'b')", "INSERT INTO R VALUES (3, 'c')"]);
             db.close().unwrap();
         }
+        // 删除的表留下许多页,超出第一份空闲页清单的范围。
+        "dropped" => {
+            let db = new_db(dir, 3, &["CREATE TABLE GONE (ID INTEGER, S VARCHAR(4000))", "CREATE TABLE T (ID INTEGER)",
+                "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 40000) DO BEGIN \
+                 INSERT INTO GONE VALUES (:I, LPAD('', 4000, 'abcdefg')); I = I + 1; END END"]);
+            db.close().unwrap();
+            let db = open(path.to_str().unwrap());
+            run(&db, &["DROP TABLE GONE", "INSERT INTO T VALUES (1)"]);
+            db.close().unwrap();
+            // 第二份在它所管范围的前一页,与 census 中的算法相同。
+            assert_eq!(Raw::read(&path).of_type(2), [1, (4096 - 20) * 8 - 1]);
+        }
+        // 编号、普通内容,以及一些不符合后来加上的规则的行。
+        "mixed_rows" => {
+            let db = new_db(dir, 3, &["CREATE TABLE M (ID INTEGER, V INTEGER, B BLOB SUB_TYPE TEXT)", "CREATE TABLE N (ID INTEGER)",
+                "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 3500) DO BEGIN \
+                 INSERT INTO M VALUES (:I, MOD(:I, 50), 'note ' || :I); INSERT INTO N VALUES (:I); I = I + 1; END END",
+                "ALTER TABLE M ADD CONSTRAINT CK CHECK (V <> 7)"]);
+            db.close().unwrap();
+        }
         "arrays" => {
             let db = new_db(dir, 3, &[
                 "CREATE TABLE A (ID INTEGER NOT NULL PRIMARY KEY, ARR INTEGER [1:3])",
@@ -542,6 +562,61 @@ fn duplicate_rows_never_created() {
         assert!(log.extra.is_empty(), "{log:?}");
         assert_eq!(log.lost.len(), usize::from(crash.starts_with("read")), "{log:?}");
     }
+}
+
+/// 在各种时机随机崩溃:没有重复,没有漏报,另存的行也不重复。
+#[test]
+fn random_crashes_never_repeat_or_hide_rows() {
+    let (mut one_by_one, mut bulk) = (0, 0);
+    for seed in 1..=3 {
+        let runs = env::temp_dir().join(format!("fbrepair-runs-{seed}"));
+        let _ = fs::remove_file(&runs);
+        let run = salvage("mixed_rows", &[("FBREPAIR_SALVAGE_CRASH", &format!("random|{seed}")), ("FBREPAIR_SALVAGE_RUNS", runs.to_str().unwrap())]);
+        fs::remove_file(&runs).unwrap();
+        let crashes: Vec<_> = run.log.lines().filter_map(|l| l.strip_prefix("假装崩溃: ")).collect();
+        println!("{seed}: {crashes:?}");
+        assert!(!crashes.is_empty());
+        bulk += crashes.iter().filter(|c| c.starts_with("bulk")).count();
+        one_by_one += crashes.iter().filter(|c| c.starts_with("s") || c.starts_with("committed")).count();
+        let number = |table: &str, field: &str| -> usize {
+            let line = run.log.lines().find(|l| l.contains(&format!("TableSalvage {{ table: \"{table}\""))).unwrap();
+            line.split_once(&format!(" {field}: ")).unwrap().1.split([',', ' ']).next().unwrap().parse().unwrap()
+        };
+        for table in ["M", "N"] {
+            let d = &run.tables[table];
+            let (unreadable, rejected, blobs) = (number(table, "unreadable"), number(table, "rejected"), number(table, "incomplete"));
+            assert_eq!(d.extra.len(), blobs, "{table} 有重复的行 {d:?}");
+            assert_eq!(d.lost.len(), unreadable + rejected + blobs, "{table} 有没有说明的行 {d:?}\n{}", run.text);
+            assert_eq!((d.new, number(table, "absent"), number(table, "hidden")), (number(table, "copied"), 0, 0));
+            assert!(unreadable + blobs < 5, "{table} 丢得太多 {d:?}");
+        }
+        let csv = run.csv.as_ref().unwrap();
+        let mut ids: Vec<_> = csv.lines().skip(1).map(|l| l.rsplit(',').nth(2).unwrap().to_owned()).collect();
+        assert_eq!(ids.len(), number("M", "rejected"));
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), number("M", "rejected"), "另存的行有重复");
+    }
+    assert!(bulk > 0 && one_by_one > 0, "{bulk} {one_by_one}");
+}
+
+/// 删除了的表留下的页写进日志。它们大多仍被同样已释放的指针页指着,不能确定,所以不算已释放。
+#[test]
+fn pages_of_dropped_tables_are_logged() {
+    let run = salvage("dropped", &[]);
+    run.intact_except(&[]);
+    let line = run.log.lines().find(|l| l.contains("的表不在清单中")).unwrap_or_else(|| panic!("{}", run.log));
+    println!("{line}");
+    let numbers: Vec<usize> = line.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    assert!(numbers[1] > 33_000 && numbers[2] > 900, "{line}");
+}
+
+/// 全部复制完之后,断开损坏的原库时崩溃:结果不能作废。
+#[test]
+fn crash_while_disconnecting_keeps_the_result() {
+    let run = salvage("healthy", &[("FBREPAIR_SALVAGE_CRASH", "disconnect||0")]);
+    run.intact_except(&[]);
+    assert!(run.log.contains("引擎崩溃"), "没有崩溃过\n{}", run.log);
 }
 
 #[test]

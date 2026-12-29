@@ -43,15 +43,15 @@ use windows_sys::Win32::{
 };
 
 use crate::{
+    census::{census, Census},
     fb::{
         consts::*,
         db::{attach, create, sweep, AttachOpts, Db, ErrCounts, Value},
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
-    rawpage::defines_shadow,
     runtime::{cleanup_stale, wide, Runtime},
-    salvage::{salvage, Salvage, REJECTED},
+    salvage::{salvage, write_index, Salvage, REJECTED},
 };
 
 /// 子进程既没有输出,也没有占用处理器或读写文件,超过这个时间就认为已经停住。
@@ -236,10 +236,13 @@ pub(crate) const USER_TABLES: &str = "FROM RDB$RELATIONS WHERE COALESCE(RDB$SYST
 const INACTIVE: &str = "SELECT RDB$INDEX_NAME, RDB$FOREIGN_KEY FROM RDB$INDICES \
      WHERE COALESCE(RDB$INDEX_INACTIVE, 0) <> 0 AND COALESCE(RDB$SYSTEM_FLAG, 0) = 0 PLAN (RDB$INDICES NATURAL)";
 
-fn table_names(db: &Db) -> Result<Vec<String>, FbError> {
-    let mut names: Vec<_> = db.query(&format!("SELECT RDB$RELATION_NAME {USER_TABLES}"), &[])?.iter().map(|r| text(r.first())).collect();
-    names.sort();
-    Ok(names)
+/// 用户表的名字和编号,按名字排列。
+fn user_tables(db: &Db) -> Result<Vec<(String, Option<i64>)>, FbError> {
+    let rows = db.query(&format!("SELECT RDB$RELATION_NAME, RDB$RELATION_ID {USER_TABLES}"), &[])?;
+    let id = |v: Option<&Value>| if let Some(Value::Int(n)) = v { Some(*n) } else { None };
+    let mut tables: Vec<_> = rows.iter().map(|r| (text(r.first()), id(r.get(1)))).collect();
+    tables.sort();
+    Ok(tables)
 }
 
 /// 停用的索引。外键排在最后:重建它要用到所引用表的主键索引。
@@ -262,10 +265,12 @@ fn info(fb: &Fb, path: &str) -> Result<Json, FbError> {
         &[],
     )?;
     let shadow = "SELECT RDB$FILE_NAME FROM RDB$FILES WHERE RDB$SHADOW_NUMBER > 0 PLAN (RDB$FILES NATURAL)";
+    let (tables, ids): (Vec<_>, Vec<_>) = user_tables(&db)?.into_iter().unzip();
     Ok(json!({
         "shadow": !db.query(shadow, &[])?.is_empty(),
         "owner": owner.first().map(|r| text(r.first())),
-        "tables": table_names(&db)?,
+        "tables": tables,
+        "ids": ids,
         "inactive": inactive(&db)?,
     }))
 }
@@ -285,7 +290,7 @@ pub(crate) fn say_item(item: usize, result: Result<Json, FbError>) {
 
 fn counts(fb: &Fb, path: &str, skip: usize) -> Result<Json, FbError> {
     let db = attach(fb, path, &READ)?.use_dialect_3();
-    for (i, name) in table_names(&db)?.iter().enumerate().skip(skip) {
+    for (i, (name, _)) in user_tables(&db)?.iter().enumerate().skip(skip) {
         let rows = db.query(&format!("SELECT COUNT(*) FROM {}", quoted(name)), &[]);
         say_item(i, rows.map(|r| match r.first().and_then(|r| r.first()) {
             Some(Value::Int(n)) => json!(n),
@@ -534,8 +539,23 @@ struct Snapshot {
     info: Option<Json>,
     /// 表 → 行数,读不出来时为 None。
     rows: BTreeMap<String, Option<i64>>,
+    /// 只用于原库。表 → 直接从文件中数出的有效记录数,没有时不在其中。正常的库中不会多于 `rows`。
+    live: BTreeMap<String, i64>,
     /// 种类 → 清单,读不出来时为 None。
     objects: BTreeMap<&'static str, Option<BTreeSet<String>>>,
+}
+
+impl Snapshot {
+    /// 表中有这么多条记录还在文件中,引擎却找不到。
+    fn hidden(&self, table: &str) -> i64 {
+        let seen = self.rows.get(table).copied().flatten();
+        self.live.get(table).zip(seen).map_or(0, |(live, seen)| (live - seen).max(0))
+    }
+
+    /// 至少应当有的记录数。引擎读不出来时为 None。
+    fn expected(&self, table: &str) -> Option<i64> {
+        self.rows.get(table).copied().flatten().map(|n| n + self.hidden(table))
+    }
 }
 
 struct Candidate {
@@ -562,16 +582,16 @@ impl Candidate {
 
     /// 逐表抢救的结果是否应当代替前两级的 `other`。相同时用前面的。
     fn rescues_more_than(&self, other: &Candidate) -> bool {
-        // 前两级保留数组,逐表抢救不能,所以丢了数组的记录不算救回。
-        let arrays = self.salvage.as_ref().map_or(0, Salvage::array_rows) as i64;
-        self.total() - arrays > other.total()
+        // 内容不全的记录不算救回:前两级保留数组,逐表抢救不能。
+        let incomplete = self.salvage.as_ref().map_or(0, Salvage::incomplete) as i64;
+        self.total() - incomplete > other.total()
     }
 
     /// 有表的记录数少于原库,或者原库的记录数读不出来、无法确认。
     fn lacks_rows(&self, base: &Snapshot) -> bool {
         base.info.is_none()
-            || base.rows.iter().any(|(t, n)| match (n, self.snap.rows.get(t)) {
-                (Some(n), Some(Some(m))) => m < n,
+            || base.rows.keys().any(|t| match (base.expected(t), self.snap.rows.get(t)) {
+                (Some(n), Some(Some(m))) => *m < n,
                 _ => true,
             })
     }
@@ -750,18 +770,23 @@ impl Ctx<'_> {
         self.copy(original, size, &work)?;
         // 必须在引擎第一次打开副本之前检查:引擎会打开、甚至写入生产环境的影子文件。
         let mut copy = Cancellable(File::open(&work).map_err(|e| format!("读取副本失败:{e}"))?, self.cancel);
-        let shadow = defines_shadow(&mut copy, header.page_size);
+        // 引擎一打开副本就会改动文件头,所以各表的记录也在这时清点。
+        let started = Instant::now();
+        let census = census(&mut copy, header.page_size);
         if self.cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        if shadow.map_err(|e| format!("读取副本失败:{e}"))? {
+        let census = census.map_err(|e| format!("读取副本失败:{e}"))?;
+        if census.shadow {
             return Err(SHADOW.into());
         }
         drop(copy);
+        self.note(&format!("清点文件中的记录用了 {:?}: {census:?}", started.elapsed()));
         self.online(header, &work)?;
 
         self.step("正在读取表和记录数…");
-        let base = self.snapshot(&work)?;
+        let mut base = self.snapshot(&work)?;
+        base.live = by_table(&base, &census.live);
         if base.info.as_ref().is_some_and(|i| i["shadow"] == true) {
             return Err(SHADOW.into());
         }
@@ -853,7 +878,8 @@ impl Ctx<'_> {
         let clean = self.verify("verify", best.path.to_str().unwrap_or_default())?.is_some_and(|e| e.total() == 0);
         // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
         let direct = !best.mended && best.salvage.is_none();
-        let whole = best.complete(&base) && best.failed_indexes.is_empty() && clean && direct && !system;
+        let hidden: i64 = base.rows.keys().map(|t| base.hidden(t)).sum();
+        let whole = hidden == 0 && best.complete(&base) && best.failed_indexes.is_empty() && clean && direct && !system;
         let status = match errors {
             Some(e) if whole && e.total() == 0 => Status::Healthy,
             Some(e) if whole && e.index_only() => Status::Fixed,
@@ -872,6 +898,10 @@ impl Ctx<'_> {
         if system {
             notes.push("数据库的内部目录(系统索引)损坏,恢复时可能漏掉部分定义,软件可能因此出错。".into());
         }
+        if hidden > 0 {
+            notes.push("有些记录还在文件中,但因损坏已经找不到,数目见下面各表。存放在同一位置的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
+        }
+        notes.extend(unfinished(errors, &base, &census));
         if best.mended {
             notes.push("数据库经过修补,损坏位置附近的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
         }
@@ -944,6 +974,18 @@ impl Ctx<'_> {
         let file = |name: &str| dir.join(name).to_str().map(str::to_owned).ok_or("路径中有无法识别的字符".to_owned());
         let (work, new) = (file("work.fdb")?, file("level3.fdb")?);
         self.copy(original, size, &work)?;
+        // 同样必须在引擎第一次打开副本之前。
+        let mut copy = Cancellable(File::open(&work).map_err(|e| format!("读取副本失败:{e}"))?, self.cancel);
+        let indexed = write_index(&mut copy, header.page_size, &dir.join("level3.idx"));
+        drop(copy);
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        if let Err(e) = indexed {
+            self.note(&format!("列出数据页失败: {e}"));
+            self.disk_full(&work)?;
+            return Ok(None);
+        }
         self.online(header, &work)?;
         let owner = owner(base).unwrap_or("SYSDBA").to_owned();
         match salvage(self, dir, &work, &new, &owner)? {
@@ -996,7 +1038,7 @@ impl Ctx<'_> {
         let rows = tables.into_iter().zip(counts.iter().map(Json::as_i64)).collect();
         let lists = self.items(&["objects", path], KINDS.len())?;
         let objects = KINDS.into_iter().zip(lists.into_iter().map(|l| serde_json::from_value(l).ok())).collect();
-        Ok(Snapshot { info: Some(info), rows, objects })
+        Ok(Snapshot { info: Some(info), rows, live: BTreeMap::new(), objects })
     }
 
     /// 执行逐项报告结果的操作。在某一项上崩溃或停住时,跳过它继续。读不出来的项为 null。
@@ -1220,6 +1262,27 @@ fn enough_space(dir: &Path, need: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// 把按表号的数目换成按表名的。
+fn by_table(base: &Snapshot, counts: &BTreeMap<u16, u64>) -> BTreeMap<String, i64> {
+    let list = |key: &str| base.info.as_ref().and_then(|i| i[key].as_array()).cloned().unwrap_or_default();
+    let named = list("tables").into_iter().zip(list("ids")).filter_map(|(name, id)| {
+        let id = u16::try_from(id.as_i64()?).ok()?;
+        Some((name.as_str()?.to_owned(), *counts.get(&id)? as i64))
+    });
+    named.collect()
+}
+
+/// 没有提交的记录不算丢失。但记录提交状态的地方本身有损坏时,这个判断不一定对,要说明有多少。
+fn unfinished(errors: Option<ErrCounts>, base: &Snapshot, census: &Census) -> Option<String> {
+    if errors.is_some_and(|e| e.tip == 0 && e.record == 0) {
+        return None;
+    }
+    let list: Vec<_> = by_table(base, &census.pending).iter().map(|(t, n)| format!("{t} {n} 条")).collect();
+    (!list.is_empty()).then(|| {
+        format!("以下记录在文件中标为没有保存完成,所以没有算作丢失;但数据库有损坏,这个标记不一定可靠:{}。", list.join("、"))
+    })
+}
+
 fn owner(base: &Snapshot) -> Option<&str> {
     base.info.as_ref()?["owner"].as_str().filter(|o| !o.is_empty())
 }
@@ -1263,11 +1326,23 @@ fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Can
     }
     let mut same = 0;
     for (table, n) in &base.rows {
+        let hidden = base.hidden(table);
+        let unread = best.salvage.as_ref().is_some_and(|s| s.tables.iter().any(|t| t.table == *table && t.hidden > 0));
         match (n, best.snap.rows.get(table).copied().flatten()) {
+            (Some(n), Some(m)) if hidden > 0 => {
+                let expected = n + hidden;
+                out += &format!("表 {table}:文件中至少有 {expected} 条记录,其中 {hidden} 条因损坏找不到;修复后 {m} 条");
+                out += &if m < expected { format!(",至少少 {} 条\n", expected - m) } else { "\n".into() };
+            }
+            // 具体的数目已在上面的说明中。
+            (Some(n), Some(m)) if m >= *n && unread => out += &format!("表 {table}:原有至少 {n} 条,修复后 {m} 条,仍有丢失\n"),
             (Some(n), Some(m)) if m >= *n => same += 1,
             (Some(n), Some(m)) => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条,少 {} 条\n", n - m),
             (Some(n), None) => out += &format!("表 {table}:原有 {n} 条,修复后读不出来\n"),
-            (None, Some(m)) => out += &format!("表 {table}:原有条数无法统计,修复后 {m} 条,可能有丢失\n"),
+            (None, Some(m)) => match base.live.get(table) {
+                Some(live) => out += &format!("表 {table}:原有至少 {live} 条,修复后 {m} 条,可能有丢失\n"),
+                None => out += &format!("表 {table}:原有条数无法统计,修复后 {m} 条,可能有丢失\n"),
+            },
             (None, None) => out += &format!("表 {table}:没有救回来\n"),
         }
     }
@@ -1324,13 +1399,13 @@ mod tests {
     #[test]
     fn salvage_replaces_only_a_worse_result() {
         let mended = candidate(100, None);
-        let salvaged = |rows, array_rows| {
-            let table = crate::salvage::TableSalvage { array_rows, ..Default::default() };
+        let salvaged = |rows, incomplete| {
+            let table = crate::salvage::TableSalvage { incomplete, ..Default::default() };
             candidate(rows, Some(Salvage { tables: vec![table], ..Default::default() }))
         };
         assert!(salvaged(101, 0).rescues_more_than(&mended));
         assert!(!salvaged(100, 0).rescues_more_than(&mended));
-        // 多救回一条,却丢了许多数组。
+        // 多救回一条,却有许多条的数组或 BLOB 留空。
         assert!(!salvaged(101, 50).rescues_more_than(&mended));
         assert!(salvaged(151, 50).rescues_more_than(&mended));
     }
@@ -1349,12 +1424,27 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_rows_are_mentioned_only_when_the_marks_are_doubtful() {
+        let base = Snapshot { info: Some(json!({ "tables": ["A", "B"], "ids": [128, 129] })), ..Default::default() };
+        let census = Census { pending: [(129, 7), (300, 1)].into(), ..Default::default() };
+        let text = |errors| unfinished(errors, &base, &census);
+        assert_eq!(text(Some(ErrCounts { page: 3, ..Default::default() })), None);
+        for errors in [None, Some(ErrCounts { tip: 1, ..Default::default() }), Some(ErrCounts { record: 1, ..Default::default() })] {
+            assert!(text(errors).unwrap().contains(":B 7 条。"));
+        }
+        assert_eq!(unfinished(None, &base, &Census::default()), None);
+    }
+
+    #[test]
     fn salvage_is_needed_when_rows_are_missing_or_unknown() {
         let base = |rows| Snapshot { info: Some(Json::Null), rows: [("T".to_owned(), rows)].into(), ..Default::default() };
         assert!(!candidate(100, None).lacks_rows(&base(Some(100))));
         assert!(candidate(99, None).lacks_rows(&base(Some(100))));
         assert!(candidate(99, None).lacks_rows(&base(None)));
         assert!(candidate(99, None).lacks_rows(&Snapshot::default()));
+        // 引擎说有 100 条,文件中却有 120 条。
+        let hidden = Snapshot { live: [("T".to_owned(), 120)].into(), ..base(Some(100)) };
+        assert!(candidate(100, None).lacks_rows(&hidden) && !candidate(120, None).lacks_rows(&hidden));
     }
 
     #[test]

@@ -5,11 +5,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::header::valid_page_size;
 
-const PAGE_TYPE_DATA: u8 = 5;
+pub(crate) const PAGE_TYPE_DATA: u8 = 5;
 /// 数据页行目录的起点,每项为 offset u16、length u16。
 const DIR_START: usize = 24;
 /// 记录头长度(到行数据为止)。
-const RECORD_HEADER_LEN: usize = 13;
+pub(crate) const RECORD_HEADER_LEN: usize = 13;
 /// chain、fragment、blob:这些行不是一条记录的主体。
 ///
 /// deleted(1)不在其中:删除它的事务可能没有提交(程序崩溃、断电),那么这一行仍然有效。
@@ -32,31 +32,43 @@ pub fn db_key(relation_id: u16, record_no: u64) -> [u8; 8] {
     [r0, r1, 0, stored[4], stored[0], stored[1], stored[2], stored[3]]
 }
 
-/// 扫描整个文件,返回某表的候选记录号,升序去重。
-/// 末尾不足一页的部分忽略。内存不足时返回错误,而不是让 32 位进程中止。
-pub fn candidate_records(
+/// 从头逐页读取整个文件,`each` 返回 false 时停止。末尾不足一页的部分忽略。
+pub(crate) fn each_page(
     f: &mut (impl Read + Seek),
     page_size: u16,
-    relation_id: u16,
-) -> io::Result<Vec<u64>> {
+    mut each: impl FnMut(u32, &[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
     if !valid_page_size(page_size) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
     }
     f.seek(SeekFrom::Start(0))?;
     let mut page = vec![0u8; page_size as usize];
-    let mut found = Vec::new();
-    loop {
+    for number in 0u32.. {
         match f.read_exact(&mut page) {
-            Ok(()) => {
-                // 一页最多加入这么多项,scan_page 不会再分配内存。
-                let most = max_records_per_page(page_size) as usize;
-                found.try_reserve(most).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                scan_page(&page, relation_id, &mut found);
-            }
+            Ok(()) if each(number, &page)? => {}
+            Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
+
+/// 扫描整个文件,返回某表的候选记录号,升序去重。
+/// 内存不足时返回错误,而不是让 32 位进程中止。
+pub fn candidate_records(
+    f: &mut (impl Read + Seek),
+    page_size: u16,
+    relation_id: u16,
+) -> io::Result<Vec<u64>> {
+    let mut found = Vec::new();
+    each_page(f, page_size, |_, page| {
+        // 一页最多加入这么多项,scan_page 不会再分配内存。
+        let most = max_records_per_page(page_size) as usize;
+        found.try_reserve(most).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        scan_page(page, relation_id, &mut found);
+        Ok(true)
+    })?;
     found.sort_unstable();
     found.dedup();
     Ok(found)
@@ -70,28 +82,29 @@ pub struct PageRef {
     pub page: u32,
 }
 
-/// 扫描整个文件,列出所有表的数据页,按 `(relation, sequence, page)` 升序。
-/// 末尾不足一页的部分忽略。内存不足时返回错误。
-pub fn data_pages(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<Vec<PageRef>> {
-    if !valid_page_size(page_size) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
-    }
-    f.seek(SeekFrom::Start(0))?;
-    let mut page = vec![0u8; page_size as usize];
+/// 第 `number` 页如果是数据页,它属于哪张表。
+pub(crate) fn data_page(page: &[u8], number: u32) -> Option<PageRef> {
+    let sequence = i32::from_le_bytes([page[16], page[17], page[18], page[19]]);
+    let sequence = u32::try_from(sequence).ok().filter(|_| page[0] == PAGE_TYPE_DATA)?;
+    Some(PageRef { relation: u16::from_le_bytes([page[20], page[21]]), sequence, page: number })
+}
+
+/// 扫描整个文件,列出所有表的数据页,按 `(relation, sequence, page)` 升序。`each` 逐页调用。
+/// 内存不足时返回错误。
+pub fn data_pages(
+    f: &mut (impl Read + Seek),
+    page_size: u16,
+    mut each: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<Vec<PageRef>> {
     let mut found = Vec::new();
-    for number in 0u32.. {
-        match f.read_exact(&mut page) {
-            Ok(()) => {
-                let sequence = i32::from_le_bytes([page[16], page[17], page[18], page[19]]);
-                if let (PAGE_TYPE_DATA, Ok(sequence)) = (page[0], u32::try_from(sequence)) {
-                    found.try_reserve(1).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                    found.push(PageRef { relation: u16::from_le_bytes([page[20], page[21]]), sequence, page: number });
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e),
+    each_page(f, page_size, |number, page| {
+        each(page)?;
+        if let Some(p) = data_page(page, number) {
+            found.try_reserve(1).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            found.push(p);
         }
-    }
+        Ok(true)
+    })?;
     found.sort_unstable();
     Ok(found)
 }
@@ -113,26 +126,10 @@ const FILES_SHADOW_FIELD: usize = 5;
 const DELTA: u16 = 32;
 const INCOMPLETE: u16 = 8;
 
-/// 数据库是否定义了(或刚删除、还能看到)影子文件。不经过引擎:引擎一打开副本就会打开生产环境的影子文件。
+/// 这一页是否定义了(或刚删除、还能看到)影子文件。不经过引擎:引擎一打开副本就会打开生产环境的影子文件。
 ///
 /// 检查所有版本的记录:删除没有提交时,旧版本仍然有效。读不懂的记录一律当作影子文件。
-pub fn defines_shadow(f: &mut (impl Read + Seek), page_size: u16) -> io::Result<bool> {
-    if !valid_page_size(page_size) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "页大小无效"));
-    }
-    f.seek(SeekFrom::Start(0))?;
-    let mut page = vec![0u8; page_size as usize];
-    loop {
-        match f.read_exact(&mut page) {
-            Ok(()) if page_has_shadow(&page) => return Ok(true),
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn page_has_shadow(page: &[u8]) -> bool {
+pub(crate) fn page_has_shadow(page: &[u8]) -> bool {
     let word = |at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
     if page[0] != PAGE_TYPE_DATA || word(20) != RDB_FILES {
         return false;
@@ -166,7 +163,7 @@ fn page_has_shadow(page: &[u8]) -> bool {
 }
 
 /// 解压一条记录:正数 n 之后是 n 个原样的字节,负数 -n 之后的一个字节重复 n 次。长度不是 `len` 时返回 None。
-fn unpack(mut data: &[u8], len: usize) -> Option<Vec<u8>> {
+pub(crate) fn unpack(mut data: &[u8], len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
         let (&control, rest) = data.split_first()?;
@@ -186,8 +183,13 @@ fn unpack(mut data: &[u8], len: usize) -> Option<Vec<u8>> {
     data.iter().all(|&b| b == 0).then_some(out)
 }
 
-/// `page` 必须是一整页(长度为合法页大小)。
 fn scan_page(page: &[u8], relation_id: u16, found: &mut Vec<u64>) {
+    primary_rows(page, relation_id, |record, _| found.push(record));
+}
+
+/// 一页上某表的各条记录的主体:记录号,以及它在页中的位置(记录头一定在页内)。记录号升序。
+/// `page` 必须是一整页(长度为合法页大小)。
+pub(crate) fn primary_rows(page: &[u8], relation_id: u16, mut each: impl FnMut(u64, usize)) {
     let word = |at: usize| u16::from_le_bytes([page[at], page[at + 1]]);
     if page[0] != PAGE_TYPE_DATA || word(20) != relation_id {
         return;
@@ -207,7 +209,7 @@ fn scan_page(page: &[u8], relation_id: u16, found: &mut Vec<u64>) {
         }
         let record_no = first + slot;
         if word(offset + 10) & NOT_PRIMARY == 0 && record_no <= MAX_RECORD_NO {
-            found.push(record_no);
+            each(record_no, offset);
         }
     }
 }
@@ -254,7 +256,7 @@ mod tests {
     }
 
     fn shadow(bytes: Vec<u8>) -> bool {
-        defines_shadow(&mut Cursor::new(bytes), PS).unwrap()
+        page_has_shadow(&bytes)
     }
 
     #[test]
@@ -349,7 +351,7 @@ mod tests {
         index_page[0] = 7;
         file.extend(index_page);
         file.extend_from_slice(&data_page(9, 128, &[(100, 0)])[..600]);
-        let pages = data_pages(&mut Cursor::new(&file), PS).unwrap();
+        let pages = data_pages(&mut Cursor::new(&file), PS, |_| Ok(())).unwrap();
         let found: Vec<_> = pages.iter().map(|p| (p.relation, p.sequence, p.page)).collect();
         assert_eq!(found, [(128, 2, 2), (128, 2, 4), (129, 0, 3), (129, 3, 1)]);
 
@@ -364,9 +366,9 @@ mod tests {
     fn data_pages_reports_errors() {
         let mut file = data_page(0, 128, &[(100, 0)]);
         file.extend(data_page(1, 128, &[(100, 0)]));
-        let e = data_pages(&mut FailsAfterFirstPage(Cursor::new(file)), PS).unwrap_err();
+        let e = data_pages(&mut FailsAfterFirstPage(Cursor::new(file)), PS, |_| Ok(())).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(23));
-        assert_eq!(data_pages(&mut Cursor::new([0; 64]), 1000).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(data_pages(&mut Cursor::new([0; 64]), 1000, |_| Ok(())).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

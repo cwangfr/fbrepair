@@ -171,6 +171,22 @@ pub fn endless_loop(path: &Path, table: &str) {
     file.write_all(&content).unwrap();
 }
 
+/// 清除指针页中指向中间一个数据页的一项:引擎再也找不到这一页,也不报错。返回这一页上的记录数。
+pub fn hide_data_page(path: &Path, table: &str) -> usize {
+    let db = open(path.to_str().unwrap());
+    let id = tables(&db).into_iter().find(|t| t.name == table).unwrap().id;
+    db.close().unwrap();
+    let raw = Raw::read(path);
+    let page = raw.middle_data_page(id);
+    let pointers = raw.pointer_pages(id).into_iter();
+    let mut slots = pointers.flat_map(|p| (0..usize::from(raw.word(p, 24))).map(move |i| p as usize * raw.page_size + 32 + 4 * i));
+    let slot = slots.find(|&at| raw.bytes[at..at + 4] == page.to_le_bytes()).unwrap();
+    let mut bytes = raw.bytes.clone();
+    bytes[slot..slot + 4].fill(0);
+    fs::write(path, bytes).unwrap();
+    raw.records_on(page, id).len()
+}
+
 /// 在另一个副本中删除最后一行,取删除后的主键索引页。它比原来的页少一项,放回原处后就缺了这一行。
 fn index_page_missing_an_entry(source: &Source, path: &Path) -> (u32, Vec<u8>) {
     let Source { raw, table, records, .. } = source;

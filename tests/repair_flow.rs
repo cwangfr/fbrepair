@@ -17,12 +17,12 @@ use std::{
 };
 
 use common::{
-    corrupt::{endless_loop, inflict, Damage, Raw},
+    corrupt::{endless_loop, hide_data_page, inflict, Damage, Raw},
     fixture::{self, build, tables, FixtureOpts},
-    open, Dir,
+    engine, open, Dir,
 };
 use fbrepair::{
-    fb::db::Value,
+    fb::db::{create, sweep, Db, Value},
     rawpage::db_key,
 };
 
@@ -69,7 +69,88 @@ fn put(path: &Path, raw: &Raw, page: u32, content: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+const FILL: &str = "EXECUTE BLOCK AS DECLARE I INTEGER = 0; BEGIN WHILE (I < 20000) DO BEGIN \
+                    INSERT INTO T VALUES (:I, LPAD('', 40, 'abcdefg')); I = I + 1; END END";
+
+/// 没有损坏、但经历过各种删改的数据库。文件中留有许多不再有效的内容,不能误报为丢失。
+fn used(kind: &str, dir: &Path) {
+    let path = dir.join("DATA.FDB");
+    let text = path.to_str().unwrap();
+    let run = |db: &Db, list: &[&str]| list.iter().for_each(|s| db.exec(s).unwrap_or_else(|e| panic!("{s}: {e}")));
+    let db = create(&engine().1, text, "SYSDBA", 4096, 3).unwrap();
+    run(&db, &["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "CREATE TABLE K (ID INTEGER)", "INSERT INTO K VALUES (1)", FILL]);
+    db.close().unwrap();
+    // 每次重新连接之后才会清理。
+    let session = |list: &[&str]| {
+        let db = open(text);
+        run(&db, list);
+        db.close().unwrap();
+    };
+    // 事务没有提交时复制文件,与程序中途断电的结果相同。
+    let cut = |work: &dyn Fn(&Db)| {
+        let db = open(text);
+        work(&db);
+        fs::copy(&path, dir.join("CUT.FDB")).unwrap();
+        // 不断开连接:那样会撤销没有提交的内容,并等待事务结束。这个进程随后就退出。
+        std::mem::forget(db);
+    };
+    let count = "SELECT COUNT(*) FROM T";
+    match kind {
+        "used_deleted" => session(&["DELETE FROM T WHERE MOD(ID, 3) = 0"]),
+        "used_updated" => session(&["UPDATE T SET S = LPAD('', 70, 'xy') WHERE MOD(ID, 2) = 0", "UPDATE T SET S = 'q' WHERE MOD(ID, 5) = 0"]),
+        "used_emptied" => session(&["DELETE FROM T WHERE ID > 100"]),
+        "used_collected" => {
+            session(&["DELETE FROM T WHERE ID > 100"]);
+            session(&[count]);
+            session(&["DELETE FROM T"]);
+            session(&[count]);
+            session(&["INSERT INTO T VALUES (1, 'x')"]);
+        }
+        "used_swept" => {
+            session(&["DELETE FROM T WHERE ID > 100"]);
+            sweep(&engine().1, text).unwrap();
+        }
+        "used_recreated" => {
+            session(&["DROP TABLE T"]);
+            session(&["CREATE TABLE T (ID INTEGER, S VARCHAR(80))", "INSERT INTO T VALUES (1, 'x')"]);
+        }
+        // 没有提交的事务编号正好是文件头中最后的一个。
+        "used_uncommitted" => cut(&|db| {
+            let tx = db.begin().unwrap();
+            tx.query(&FILL.replace("20000", "60000"), &[]).unwrap();
+            std::mem::forget(tx);
+        }),
+        "used_unfinished" => cut(&|db| {
+            let tx = db.begin().unwrap();
+            tx.query("DELETE FROM T WHERE ID < 5000", &[]).unwrap();
+            tx.query("UPDATE T SET S = LPAD('', 60, 'y') WHERE ID > 15000", &[]).unwrap();
+            tx.query(FILL, &[]).unwrap();
+            db.exec("INSERT INTO T VALUES (-2, 'committed')").unwrap();
+            std::mem::forget(tx);
+        }),
+        // 一个很早的事务一直没有结束,之后的事务用了多个事务页。
+        "used_long" => cut(&|db| {
+            let tx = db.begin().unwrap();
+            tx.query("INSERT INTO T VALUES (-1, 'never')", &[]).unwrap();
+            for i in 0..33_000 {
+                db.exec(&format!("INSERT INTO K VALUES ({i})")).unwrap();
+            }
+            std::mem::forget(tx);
+        }),
+        _ => panic!("未知的样本 {kind}"),
+    }
+    fs::copy(&path, dir.join("good.fdb")).unwrap();
+    // 事务没有结束的,由 `case` 换成这一份。
+    let cut = dir.join("CUT.FDB");
+    let raw = Raw::read(if cut.exists() { &cut } else { &path });
+    println!("事务页 {} 个", raw.of_type(3).len());
+    assert!(kind != "used_long" || raw.of_type(3).len() > 2);
+}
+
 fn make(kind: &str, dir: &Path) {
+    if kind.starts_with("used_") && kind != "used_nbackup" {
+        return used(kind, dir);
+    }
     match kind {
         "rich1" => return fixture::rich(1, dir),
         "rich3" => return fixture::rich(3, dir),
@@ -187,6 +268,28 @@ fn make(kind: &str, dir: &Path) {
             return stale_index(&[3, 4], "DROP INDEX IX_ORDERS_ORDERED", &["RDB$INDICES", "RDB$INDEX_SEGMENTS"])
         }
         "loop" => return endless_loop(&path, "ORDERS"),
+        "hidden_page" => return println!("HIDDEN {}", hide_data_page(&path, "ORDERS")),
+        "hidden_and_pointer" => {
+            println!("HIDDEN {}", hide_data_page(&path, "CUSTOMERS"));
+            Damage::PointerPageZeroed
+        }
+        // 每行一个事务,然后把文件头中最后的事务编号改小。
+        "old_header" => {
+            let db = open(text);
+            db.exec("CREATE TABLE ENTRIES (ID INTEGER NOT NULL PRIMARY KEY)").unwrap();
+            for i in 0..500 {
+                db.exec(&format!("INSERT INTO ENTRIES VALUES ({i})")).unwrap();
+            }
+            db.close().unwrap();
+            fs::copy(&path, dir.join("good.fdb")).unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            // 最早和最后的事务编号都是较早时的值。
+            for at in [28, 32, 36] {
+                let old = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) - 200;
+                bytes[at..at + 4].copy_from_slice(&old.to_le_bytes());
+            }
+            return fs::write(&path, bytes).unwrap();
+        }
         "index" => Damage::IndexGarbage,
         "index_crash" => Damage::IndexCrash,
         "page_zeroed" => Damage::DataPageZeroed,
@@ -254,6 +357,8 @@ struct Run {
     lost: Option<usize>,
     log: String,
     elapsed: Duration,
+    /// 引擎找不到、但仍在文件中的记录数。
+    hidden: usize,
 }
 
 fn repair(dir: &Dir, name: &str) -> Run {
@@ -288,16 +393,20 @@ fn repair(dir: &Dir, name: &str) -> Run {
             .sum()
     });
     println!("丢失或改变的行: {lost:?}");
-    Run { code, text, lost, log, elapsed }
+    Run { code, text, lost, log, elapsed, hidden: 0 }
 }
 
 fn case(kind: &str, status: &str, mentions: &[&str]) -> Run {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = Dir::new(&format!("flow-{kind}"));
-    child(kind, &dir.0);
+    let made = child(kind, &dir.0);
+    if dir.0.join("CUT.FDB").exists() {
+        fs::rename(dir.0.join("CUT.FDB"), dir.0.join("DATA.FDB")).unwrap();
+    }
     let shadow = fs::read(dir.0.join("DATA.SHD")).ok();
-    let run = repair(&dir, if kind == "shadow_moved" { "MOVED.FDB" } else { "DATA.FDB" });
+    let mut run = repair(&dir, if kind == "shadow_moved" { "MOVED.FDB" } else { "DATA.FDB" });
     assert!(fs::read(dir.0.join("DATA.SHD")).ok() == shadow, "影子文件被改动");
+    run.hidden = made.lines().find_map(|l| l.split_once("HIDDEN ")).map_or(0, |l| l.1.parse().unwrap());
     let code = match status {
         "Healthy" | "Fixed" => 0,
         "Partial" => 1,
@@ -343,6 +452,51 @@ fn truncated_file_keeps_the_rest() {
 fn unreadable_table_does_not_cost_the_others() {
     let run = case("pointer", "Partial", &["逐表抢救", "表 ORDERS:有 2000 条记录读不出来", "记录数一致的表:4 个"]);
     assert_eq!(run.lost, Some(2000));
+}
+
+/// 引擎找不到一页记录,也不报错,两边的记录数一样少。只有直接看文件才能发现。
+#[test]
+fn hidden_page_is_reported() {
+    let run = case("hidden_page", "Partial", &["表 ORDERS:文件中至少有 2000 条记录", "长文本", "记录数一致的表:4 个"]);
+    println!("HIDDEN {}", run.hidden);
+    assert!(run.hidden > 0 && run.text.contains(&format!("至少少 {} 条", run.hidden)), "{}", run.text);
+}
+
+#[test]
+fn hidden_page_is_reported_by_salvage() {
+    let run = case("hidden_and_pointer", "Partial", &["表 ORDERS:有 2000 条记录读不出来", "表 CUSTOMERS:文件中至少有 400 条记录",
+        "记录数一致的表:3 个"]);
+    println!("HIDDEN {}", run.hidden);
+    assert!(run.hidden > 0 && run.text.contains(&format!("表 CUSTOMERS:有 {} 条记录还在文件中", run.hidden)), "{}", run.text);
+    assert!(run.text.contains(&format!("至少少 {} 条", run.hidden)), "{}", run.text);
+}
+
+/// 文件头没有写完:引擎认为较新的记录都没有提交。
+#[test]
+fn rows_hidden_by_an_old_header_are_reported() {
+    let run = case("old_header", "Partial", &["表 ENTRIES:文件中至少有 500 条记录", "记录数一致的表:5 个"]);
+    let lost = run.lost.unwrap();
+    assert!(lost > 100 && run.text.contains(&format!("至少少 {lost} 条")), "{lost}\n{}", run.text);
+    assert!(!run.text.contains("没有发现读不出来"), "{}", run.text);
+}
+
+/// 文件中留有的旧内容不是丢失的数据。
+#[test]
+fn deleted_rows_are_not_reported() {
+    for kind in ["used_deleted", "used_updated", "used_emptied", "used_collected", "used_swept", "used_recreated"] {
+        case(kind, "Healthy", &["没有发现损坏"]);
+    }
+}
+
+#[test]
+fn unfinished_changes_are_not_reported() {
+    for kind in ["used_unfinished", "used_long"] {
+        case(kind, "Healthy", &["没有发现损坏"]);
+    }
+    // 引擎自己的校验认为有一处错误(分配了还没有用上的页),所以不会是完好,但没有丢失记录。
+    let run = case("used_uncommitted", "Partial", &["共 1 处", "记录数一致的表:2 个"]);
+    println!("{}", run.log);
+    assert!(!run.text.contains("找不到") && !run.text.contains("没有保存完成"), "{}", run.text);
 }
 
 #[test]
