@@ -3,7 +3,8 @@
 //! 原库自始至终不写入:引擎只接触工作目录中的副本。引擎的每一步都在单独的子进程中运行,崩溃或停住时换下一种方法。
 
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
@@ -20,15 +21,22 @@ use std::{
 
 use serde_json::{json, Value as Json};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE},
+    Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, LUID,
+    },
+    Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, PrivilegeCheck, LUID_AND_ATTRIBUTES, PRIVILEGE_SET,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    },
     Storage::FileSystem::{GetDiskFreeSpaceExW, ReplaceFileW, FILE_SHARE_DELETE, FILE_SHARE_READ},
     System::{
         Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX},
         JobObjects::*,
+        RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::GetLocalTime,
         Threading::{
-            CreateMutexW, GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, TerminateProcess, CREATE_NO_WINDOW,
-            IO_COUNTERS,
+            CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetProcessIoCounters, GetProcessTimes, OpenEventW,
+            OpenProcessToken, TerminateProcess, CREATE_NO_WINDOW, IO_COUNTERS, SYNCHRONIZATION_SYNCHRONIZE,
         },
     },
 };
@@ -36,15 +44,36 @@ use windows_sys::Win32::{
 use crate::{
     fb::{
         consts::*,
-        db::{attach, sweep, AttachOpts, ErrCounts, Value},
+        db::{attach, create, sweep, AttachOpts, Db, ErrCounts, Value},
         svc, Fb, FbError,
     },
     header::{support, Header, Support},
+    rawpage::candidate_records,
     runtime::{cleanup_stale, wide, Runtime},
 };
 
 /// 子进程既没有输出,也没有占用处理器或读写文件,超过这个时间就认为已经停住。
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// 占用着处理器,但没有输出也没有读写文件:可能陷入了死循环。大库在内存中排序也会这样,所以多等一些。
+const SPIN_LIMIT: Duration = Duration::from_secs(600);
+/// 试运行引擎的时限。
+const PROBE_LIMIT: Duration = Duration::from_secs(30);
+/// 逐个读取表时,停住这么多次之后其余的不再尝试。
+const MAX_STALLS: u32 = 3;
+
+const BUSY: &str = "这台电脑上有另一个程序正在使用 Firebird。\n\
+                    请停止 Firebird 服务,关闭其他使用 Firebird 的软件(包括使用别的数据库的),再重试。";
+const STALLED: &str = "引擎停住,没有响应";
+
+/// 测试时可以缩短时限。
+fn limit(name: &str, default: Duration) -> Duration {
+    if cfg!(feature = "test-hooks") {
+        if let Some(secs) = std::env::var(name).ok().and_then(|v| v.parse().ok()) {
+            return Duration::from_secs(secs);
+        }
+    }
+    default
+}
 
 // ---- 子进程一侧 ----
 
@@ -59,7 +88,7 @@ fn say(v: Json) {
 pub fn worker(args: &[&str]) -> ! {
     // SAFETY: 只设置本进程的标志:崩溃时直接结束,不弹出系统的错误窗口。
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    let code = match job(args) {
+    let code = match choose_namespace().and_then(|()| job(args)) {
         Ok(result) => {
             say(json!({ "done": result }));
             0
@@ -69,10 +98,83 @@ pub fn worker(args: &[&str]) -> ! {
             1
         }
     };
-    // 引擎在进程正常退出时会等待约 5 秒。此时连接都已断开、文件都已写完,直接结束。
+    die(code)
+}
+
+/// 立即结束进程。引擎在进程正常退出时会等待约 5 秒,内部错误之后还可能停住。
+/// 调用时连接都已断开、文件都已写完,或者这个进程已经不可用。
+fn die(code: u32) -> ! {
     // SAFETY: 结束的是当前进程。
     unsafe { TerminateProcess(GetCurrentProcess(), code) };
     exit(code as i32)
+}
+
+/// 避免与机器上其他 Firebird 引擎互相等待。
+///
+/// 2.5 的引擎用固定的名字 `fb_trace` 建立共享内存,名字中不含锁目录。两个引擎的锁目录不同而名字相同时,后一个
+/// 会在第一次连接时无限重试,直到前一个退出。有 SeCreateGlobalPrivilege 权限的进程(服务、管理员程序)使用
+/// 全机共用的名字,其他进程使用本次登录会话内的名字,后者还带会话编号。
+///
+/// 所以优先放弃这个权限:这样既不会等待 Firebird 服务,也不会让它等待我们。
+pub fn choose_namespace() -> Result<(), FbError> {
+    let mut session = 0;
+    // SAFETY: session 是有效的输出变量。
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    let local = if session == 0 { "fb_trace_event".to_owned() } else { format!("fb_trace.{session}_event") };
+    if !event_exists(&local) {
+        global_names(false)?;
+        return Ok(());
+    }
+    if session != 0 && global_names(true)? && !event_exists("Global\\fb_trace_event") {
+        return Ok(());
+    }
+    Err(io::Error::other(BUSY).into())
+}
+
+fn event_exists(name: &str) -> bool {
+    let name = wide(name.as_ref());
+    // SAFETY: 名称以 0 结尾;打开成功的句柄随即关闭。
+    unsafe {
+        let event = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        if event.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        CloseHandle(event);
+    }
+    true
+}
+
+/// `keep` 为 false 时停用本进程的 SeCreateGlobalPrivilege。返回之后它是否有效。
+fn global_names(keep: bool) -> io::Result<bool> {
+    let check = |ok: i32| if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) };
+    let name = wide("SeCreateGlobalPrivilege".as_ref());
+    let mut token: HANDLE = null_mut();
+    // SAFETY: 各输出变量有效;名称以 0 结尾;令牌句柄只关闭一次。
+    unsafe {
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut token))?;
+        let result = (|| {
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            check(LookupPrivilegeValueW(null(), name.as_ptr(), &mut luid))?;
+            if !keep {
+                let off = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: 0 }],
+                };
+                // 本来就没有这个权限时也返回成功。
+                check(AdjustTokenPrivileges(token, 0, &off, 0, null_mut(), null_mut()))?;
+            }
+            let mut set = PRIVILEGE_SET {
+                PrivilegeCount: 1,
+                Control: 1,
+                Privilege: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+            };
+            let mut enabled = 0;
+            check(PrivilegeCheck(token, &mut set, &mut enabled))?;
+            Ok(enabled != 0)
+        })();
+        CloseHandle(token);
+        result
+    }
 }
 
 fn job(args: &[&str]) -> Result<Json, FbError> {
@@ -80,6 +182,10 @@ fn job(args: &[&str]) -> Result<Json, FbError> {
     let fb = &Fb::load(exe.parent().expect("exe 有上级目录"))?;
     let mut log = |line: &str| say(json!({ "log": line }));
     match *args {
+        ["probe", db] => {
+            create(fb, db, "SYSDBA", 4096, 3)?.close()?;
+            attach(fb, db, &READ)?.close().map(|()| Json::Null)
+        }
         ["verify", db] => verify(fb, db, VERIFY_DIAGNOSE),
         ["mend", db] => verify(fb, db, VERIFY_MEND),
         ["sweep", db] => sweep(fb, db).map(|()| Json::Null),
@@ -91,6 +197,7 @@ fn job(args: &[&str]) -> Result<Json, FbError> {
         }
         ["info", db] => info(fb, db),
         ["counts", db, skip] => counts(fb, db, skip.parse().unwrap_or(0)),
+        ["objects", db, skip] => objects(fb, db, skip.parse().unwrap_or(0)),
         ["finish", db, known] => finish(fb, db, &serde_json::from_str::<Vec<String>>(known).unwrap_or_default()),
         _ => Err(io::Error::other(format!("未知的任务: {args:?}")).into()),
     }
@@ -111,46 +218,202 @@ fn text(v: Option<&Value>) -> String {
     }
 }
 
+// 读系统表时一律不用索引:系统索引损坏时,经过索引的查询会悄悄漏掉内容。排序也在程序中做。
 const TABLES: &str = "SELECT RDB$RELATION_NAME FROM RDB$RELATIONS WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 \
      AND RDB$VIEW_BLR IS NULL AND RDB$EXTERNAL_FILE IS NULL AND COALESCE(RDB$RELATION_TYPE, 0) = 0 \
-     ORDER BY RDB$RELATION_NAME";
-/// 外键排在最后:它要用到所引用表的主键索引。
-const INACTIVE: &str = "SELECT RDB$INDEX_NAME FROM RDB$INDICES WHERE COALESCE(RDB$INDEX_INACTIVE, 0) <> 0 \
-     AND COALESCE(RDB$SYSTEM_FLAG, 0) = 0 \
-     ORDER BY CASE WHEN RDB$FOREIGN_KEY IS NULL THEN 0 ELSE 1 END, RDB$INDEX_NAME";
+     PLAN (RDB$RELATIONS NATURAL)";
+const INACTIVE: &str = "SELECT RDB$INDEX_NAME, RDB$FOREIGN_KEY FROM RDB$INDICES \
+     WHERE COALESCE(RDB$INDEX_INACTIVE, 0) <> 0 AND COALESCE(RDB$SYSTEM_FLAG, 0) = 0 PLAN (RDB$INDICES NATURAL)";
+
+fn table_names(db: &Db) -> Result<Vec<String>, FbError> {
+    let mut names: Vec<_> = db.query(TABLES, &[])?.iter().map(|r| text(r.first())).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// 停用的索引。外键排在最后:重建它要用到所引用表的主键索引。
+fn inactive(db: &Db) -> Result<Vec<String>, FbError> {
+    let mut rows: Vec<_> =
+        db.query(INACTIVE, &[])?.iter().map(|r| (!text(r.get(1)).is_empty(), text(r.first()))).collect();
+    rows.sort();
+    Ok(rows.into_iter().map(|r| r.1).collect())
+}
+
+fn quoted(name: &str, dialect: u16) -> String {
+    if dialect == 1 { name.to_owned() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
+}
 
 fn info(fb: &Fb, path: &str) -> Result<Json, FbError> {
     let db = attach(fb, path, &READ)?;
-    let list = |sql| Ok::<_, FbError>(db.query(sql, &[])?.iter().map(|r| text(r.first())).collect::<Vec<_>>());
+    let owner = db.query(
+        "SELECT RDB$OWNER_NAME FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'RDB$DATABASE' PLAN (RDB$RELATIONS NATURAL)",
+        &[],
+    )?;
+    let shadow = "SELECT RDB$FILE_NAME FROM RDB$FILES WHERE RDB$SHADOW_NUMBER > 0 PLAN (RDB$FILES NATURAL)";
     Ok(json!({
-        "shadow": !db.query("SELECT RDB$FILE_NAME FROM RDB$FILES WHERE RDB$SHADOW_NUMBER > 0", &[])?.is_empty(),
-        "owner": list("SELECT RDB$OWNER_NAME FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'RDB$DATABASE'")?.pop(),
-        "tables": list(TABLES)?,
-        "inactive": list(INACTIVE)?,
+        "shadow": !db.query(shadow, &[])?.is_empty(),
+        "owner": owner.first().map(|r| text(r.first())),
+        "tables": table_names(&db)?,
+        "inactive": inactive(&db)?,
     }))
+}
+
+/// 报告第 `item` 项的结果,读不出来时为 null。引擎内部错误之后这个进程不可再用,立即结束,由主程序接着读下一项。
+fn say_item(item: usize, result: Result<Json, FbError>) {
+    match result {
+        Ok(value) => say(json!({ "item": item, "value": value })),
+        Err(e) => {
+            say(json!({ "item": item, "value": null, "log": e.to_string() }));
+            if e.is_bugcheck() {
+                die(3);
+            }
+        }
+    }
 }
 
 fn counts(fb: &Fb, path: &str, skip: usize) -> Result<Json, FbError> {
     let db = attach(fb, path, &READ)?;
     let dialect = db.dialect()?;
-    for row in db.query(TABLES, &[])?.iter().skip(skip) {
-        let name = text(row.first());
-        let ident = if dialect == 1 { name.clone() } else { format!("\"{}\"", name.replace('"', "\"\"")) };
-        match db.query(&format!("SELECT COUNT(*) FROM {ident}"), &[]) {
-            Ok(rows) => match rows.first().and_then(|r| r.first()) {
-                Some(Value::Int(n)) => say(json!({ "table": name, "rows": n })),
-                _ => say(json!({ "table": name, "rows": null })),
-            },
-            Err(e) => {
-                say(json!({ "table": name, "rows": null, "log": e.to_string() }));
-                // 引擎内部错误之后这个进程不可再用,连断开连接都可能停住。
-                if e.is_bugcheck() {
-                    exit(3);
-                }
-            }
-        }
+    for (i, name) in table_names(&db)?.iter().enumerate().skip(skip) {
+        let rows = db.query(&format!("SELECT COUNT(*) FROM {}", quoted(name, dialect)), &[]);
+        say_item(i, rows.map(|r| match r.first().and_then(|r| r.first()) {
+            Some(Value::Int(n)) => json!(n),
+            _ => Json::Null,
+        }));
     }
     Ok(Json::Null)
+}
+
+/// 数据库中除数据以外的内容。备份和修补都可能悄悄丢掉它们,所以前后各列一份清单作比较。
+const KINDS: [&str; 13] = [
+    "表", "视图", "字段", "自定义类型", "触发器", "存储过程", "存储过程参数", "生成器", "索引", "约束", "异常", "角色和外部函数",
+    "权限",
+];
+
+fn objects(fb: &Fb, path: &str, skip: usize) -> Result<Json, FbError> {
+    let db = attach(fb, path, &READ)?;
+    let dialect = db.dialect()?;
+    for (i, kind) in KINDS.iter().enumerate().skip(skip) {
+        say_item(i, object_list(&db, dialect, kind).map(|list| json!(list)));
+    }
+    Ok(Json::Null)
+}
+
+fn object_list(db: &Db, dialect: u16, kind: &str) -> Result<Vec<String>, FbError> {
+    let read = |table: &str, columns: &str| -> Result<Vec<Vec<String>>, FbError> {
+        let rows = db.query(&format!("SELECT {columns} FROM {table} PLAN ({table} NATURAL)"), &[])?;
+        let cell = |v: &Value| match v {
+            Value::Int(n) => n.to_string(),
+            v => text(Some(v)),
+        };
+        Ok(rows.iter().map(|r| r.iter().map(cell).collect()).collect())
+    };
+    let user = |name: &str| !name.starts_with("RDB$") && !name.starts_with("MON$") && !name.is_empty();
+    let names = |table: &str, column: &str| -> Result<Vec<String>, FbError> {
+        Ok(read(table, column)?.into_iter().map(|mut r| r.remove(0)).filter(|n| user(n)).collect())
+    };
+    let relations = |view: &str| -> Result<Vec<String>, FbError> {
+        let rows = read("RDB$RELATIONS", "RDB$RELATION_NAME, CASE WHEN RDB$VIEW_BLR IS NULL THEN 0 ELSE 1 END")?;
+        Ok(rows.into_iter().filter(|r| user(&r[0]) && r[1] == view).map(|mut r| r.remove(0)).collect())
+    };
+    let mut list = match kind {
+        "表" => relations("0")?,
+        "视图" => relations("1")?,
+        "字段" => {
+            let columns = "RDB$RELATION_NAME, RDB$FIELD_NAME, COALESCE(RDB$NULL_FLAG, 0), \
+                           CASE WHEN RDB$DEFAULT_VALUE IS NULL THEN 0 ELSE 1 END";
+            let mut list = Vec::new();
+            for r in read("RDB$RELATION_FIELDS", columns)?.iter().filter(|r| user(&r[0])) {
+                list.push(format!("{}.{}", r[0], r[1]));
+                if r[2] != "0" {
+                    list.push(format!("{}.{} 的非空规则", r[0], r[1]));
+                }
+                if r[3] != "0" {
+                    list.push(format!("{}.{} 的默认值", r[0], r[1]));
+                }
+            }
+            list
+        }
+        "自定义类型" => names("RDB$FIELDS", "RDB$FIELD_NAME")?,
+        "触发器" => read("RDB$TRIGGERS", "RDB$TRIGGER_NAME, RDB$RELATION_NAME, COALESCE(RDB$SYSTEM_FLAG, 0)")?
+            .into_iter()
+            .filter_map(|r| match &r[2][..] {
+                "0" => user(&r[0]).then(|| r[0].clone()),
+                // 约束自动生成的触发器,恢复后名字会变。
+                _ => user(&r[1]).then(|| format!("{} 的约束检查", r[1])),
+            })
+            .collect(),
+        "存储过程" => names("RDB$PROCEDURES", "RDB$PROCEDURE_NAME")?,
+        "存储过程参数" => read("RDB$PROCEDURE_PARAMETERS", "RDB$PROCEDURE_NAME, RDB$PARAMETER_NAME")?
+            .iter()
+            .map(|r| format!("{}.{}", r[0], r[1]))
+            .collect(),
+        "生成器" => {
+            let mut list = Vec::new();
+            for name in names("RDB$GENERATORS", "RDB$GENERATOR_NAME")? {
+                let value = db.query(&format!("SELECT GEN_ID({}, 0) FROM RDB$DATABASE", quoted(&name, dialect)), &[])?;
+                match value.first().and_then(|r| r.first()) {
+                    Some(Value::Int(n)) => list.push(format!("{name} = {n}")),
+                    _ => list.push(name),
+                }
+            }
+            list
+        }
+        "索引" => {
+            let mut columns: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+            for r in read("RDB$INDEX_SEGMENTS", "RDB$INDEX_NAME, RDB$FIELD_POSITION, RDB$FIELD_NAME")? {
+                columns.entry(r[0].clone()).or_default().push((r[1].parse().unwrap_or(0), r[2].clone()));
+            }
+            read(
+                "RDB$INDICES",
+                "RDB$INDEX_NAME, RDB$RELATION_NAME, COALESCE(RDB$UNIQUE_FLAG, 0), COALESCE(RDB$INDEX_TYPE, 0), \
+                 RDB$FOREIGN_KEY",
+            )?
+            .iter()
+            .filter(|r| user(&r[1]))
+            .map(|r| {
+                let mut columns = columns.remove(&r[0]).unwrap_or_default();
+                columns.sort();
+                let columns: Vec<_> = columns.into_iter().map(|c| c.1).collect();
+                // 自动生成的名字恢复后会变,只比较内容。
+                let name = if user(&r[0]) { &r[0][..] } else { "" };
+                let unique = if r[2] == "1" { " 唯一" } else { "" };
+                let descending = if r[3] == "1" { " 降序" } else { "" };
+                let foreign = if r[4].is_empty() { "" } else { " 外键" };
+                format!("{name} {}({}){unique}{descending}{foreign}", r[1], columns.join(",")).trim().to_owned()
+            })
+            .collect()
+        }
+        "约束" => read("RDB$RELATION_CONSTRAINTS", "RDB$RELATION_NAME, RDB$CONSTRAINT_TYPE")?
+            .iter()
+            .map(|r| format!("{} {}", r[0], r[1]))
+            .collect(),
+        "异常" => names("RDB$EXCEPTIONS", "RDB$EXCEPTION_NAME")?,
+        "角色和外部函数" => {
+            let mut list = names("RDB$ROLES", "RDB$ROLE_NAME")?;
+            list.extend(names("RDB$FUNCTIONS", "RDB$FUNCTION_NAME")?);
+            list
+        }
+        "权限" => read("RDB$USER_PRIVILEGES", "RDB$RELATION_NAME, RDB$USER, RDB$PRIVILEGE, RDB$FIELD_NAME")?
+            .iter()
+            .filter(|r| user(&r[0]))
+            .map(|r| format!("{} 对 {} {} 的 {} 权限", r[1], r[0], r[3], r[2]))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        _ => unreachable!("未知的种类"),
+    };
+    // 相同的条目编号,这样少了一个也能发现。
+    list.sort();
+    let mut same = 1;
+    for i in 1..list.len() {
+        let first = list[i] == list[i - same];
+        same = if first { same + 1 } else { 1 };
+        if first {
+            list[i] = format!("{} #{same}", list[i]);
+        }
+    }
+    Ok(list)
 }
 
 /// 让新库联机,重建没有建成的索引。返回仍然建不成的索引。`known` 是原库中本来就停用的索引。
@@ -160,13 +423,11 @@ fn finish(fb: &Fb, path: &str, known: &[String]) -> Result<Json, FbError> {
     let db = attach(fb, path, &READ)?;
     let dialect = db.dialect()?;
     let mut failed = Vec::new();
-    for row in db.query(INACTIVE, &[])? {
-        let name = text(row.first());
+    for name in inactive(&db)? {
         if known.contains(&name) {
             continue;
         }
-        let ident = if dialect == 1 { name.clone() } else { format!("\"{}\"", name.replace('"', "\"\"")) };
-        if let Err(e) = db.exec(&format!("ALTER INDEX {ident} ACTIVE")) {
+        if let Err(e) = db.exec(&format!("ALTER INDEX {} ACTIVE", quoted(&name, dialect))) {
             say(json!({ "log": format!("索引 {name}: {e}") }));
             failed.push(name);
         }
@@ -247,25 +508,63 @@ pub fn stamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
+#[derive(Default)]
 struct Snapshot {
+    /// 系统表读不出来时为 None。
     info: Option<Json>,
     /// 表 → 行数,读不出来时为 None。
     rows: BTreeMap<String, Option<i64>>,
+    /// 种类 → 清单,读不出来时为 None。
+    objects: BTreeMap<&'static str, Option<BTreeSet<String>>>,
 }
 
 struct Candidate {
     path: PathBuf,
-    rows: BTreeMap<String, Option<i64>>,
+    snap: Snapshot,
     failed_indexes: Vec<String>,
+    /// 经过修补(mend)得到。
+    mended: bool,
+}
+
+/// 新库与原库相比缺少的内容。
+struct Missing {
+    objects: Vec<String>,
+    /// 原库或新库中读不出来、无法比较的种类。
+    unknown: Vec<&'static str>,
 }
 
 impl Candidate {
     fn total(&self) -> i64 {
-        self.rows.values().flatten().sum()
+        self.snap.rows.values().flatten().sum()
+    }
+
+    fn missing(&self, base: &Snapshot) -> Missing {
+        let mut missing = Missing { objects: Vec::new(), unknown: Vec::new() };
+        for kind in KINDS {
+            let list = |s: &Snapshot| s.objects.get(kind).cloned().flatten();
+            match (list(base), list(&self.snap)) {
+                (Some(old), Some(new)) => missing.objects.extend(old.difference(&new).map(|n| format!("{kind} {n}"))),
+                _ => missing.unknown.push(kind),
+            }
+        }
+        missing
+    }
+
+    /// 每个表的行数都不少于原库,其他内容也一样不缺。
+    fn complete(&self, base: &Snapshot) -> bool {
+        let missing = self.missing(base);
+        base.info.is_some()
+            && base.rows.iter().all(|(t, n)| match (n, self.snap.rows.get(t)) {
+                (Some(n), Some(Some(m))) => m >= n,
+                _ => false,
+            })
+            && missing.objects.is_empty()
+            && missing.unknown.is_empty()
     }
 }
 
-/// 修复 `original`。返回 `Err` 表示没能开始(例如数据库正在使用),此时没有留下任何文件。
+/// 修复 `original`。返回 `Err` 表示没能进行下去(例如数据库正在使用、取消),原库没有改动。
+/// 已经开始复制之后出错时,工作目录中留下 log.txt。
 pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Result<Outcome, String> {
     progress("正在检查数据库文件…");
     // 其他程序打开着数据库时(Firebird 总是以写方式打开),这里会失败。允许改名,最后替换时要用。
@@ -289,13 +588,12 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
     };
 
     let parent = original.parent().ok_or("请选择数据库文件的完整路径")?;
-    let need = size.saturating_mul(3) + (100 << 20);
-    let free = free_space(parent).map_err(|e| format!("查询磁盘空间失败:{e}"))?;
-    if free < need {
-        return Err(format!("磁盘空间不足:需要 {} MB,只剩 {} MB。", need >> 20, free >> 20));
-    }
+    // 最多同时存在:工作副本、第一次恢复的库、第二次的备份和恢复的库。
+    enough_space(parent, size.saturating_mul(4) + (500 << 20))?;
     let _ = cleanup_stale();
     let rt = Runtime::extract().map_err(|e| format!("准备运行环境失败:{e}"))?;
+    // 建索引时的排序文件放在这里。
+    enough_space(&rt.dir, size / 4 + (200 << 20))?;
     let stamp = stamp();
     let work_dir = parent.join(format!("FbRepair-{stamp}"));
     fs::create_dir(&work_dir).map_err(|e| format!("创建工作目录失败:{e}"))?;
@@ -305,13 +603,13 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
     let mut ctx = Ctx { rt: &rt, log, progress, cancel };
 
     let result = ctx.run(&mut lock, size, &work_dir, &header);
-    for name in ["work.fdb", "level1.fbk", "level2.fbk"] {
+    for name in ["engine.fdb", "work.fdb", "level1.fbk", "level2.fbk"] {
         let _ = fs::remove_file(work_dir.join(name));
     }
     match result {
         Ok((status, mut report, repaired)) => {
             if old && repaired.is_some() {
-                report.push_str("\n注意:原库的格式较旧,修复后变为 Firebird 2.5 格式。请确认现场使用的是 Firebird 2.5。\n");
+                report.insert_str(0, "注意:原库的格式较旧,修复后变为 Firebird 2.5 格式。请确认现场使用的是 Firebird 2.5。\n");
             }
             let _ = fs::write(work_dir.join("report.txt"), format!("\u{feff}{report}").replace('\n', "\r\n"));
             Ok(Outcome { status, report, repaired, work_dir, original: original.into(), stamp, _lock: lock })
@@ -329,6 +627,10 @@ pub fn repair(original: &Path, progress: Progress, cancel: &AtomicBool) -> Resul
         }
     }
 }
+
+/// `RDB$FILES` 的表编号:影子文件和增量备份文件。
+const RDB_FILES: u16 = 10;
+const SHADOW: &str = "这个数据库带有(或曾经带有)影子文件,本工具处理不了,请联系技术人员。";
 
 impl Ctx<'_> {
     fn note(&mut self, line: &str) {
@@ -350,13 +652,28 @@ impl Ctx<'_> {
         let file = |name: &str| dir.join(name).to_str().map(str::to_owned).ok_or("路径中有无法识别的字符".to_owned());
         let work = file("work.fdb")?;
 
+        self.step("正在检查运行环境…");
+        // 先在工作目录中建一个空库:引擎用不了、路径不受支持,都在这里发现,不会误认为是数据库损坏。
+        // 文件名与之后用到的最长的一样长。
+        let probe = limit("FBREPAIR_PROBE_SECS", PROBE_LIMIT);
+        match self.spawn(&["probe", &file("engine.fdb")?], probe, &mut |_| ())? {
+            Ok(_) => {}
+            Err(e) if e == STALLED => return Err(BUSY.into()),
+            Err(e) => return Err(format!("数据库引擎无法在这里工作:{e}")),
+        }
+
         self.step("正在复制数据库(原文件不会改动)…");
         self.copy(original, size, &work)?;
+        // 必须在引擎第一次打开副本之前检查:引擎会打开、甚至写入生产环境的影子文件。
+        let shadows = File::open(&work).and_then(|mut f| candidate_records(&mut f, header.page_size, RDB_FILES));
+        if !shadows.map_err(|e| format!("读取副本失败:{e}"))?.is_empty() {
+            return Err(SHADOW.into());
+        }
 
         self.step("正在读取表和记录数…");
         let base = self.snapshot(&work)?;
         if base.info.as_ref().is_some_and(|i| i["shadow"] == true) {
-            return Err("这个数据库带有影子文件,本工具处理不了,请联系技术人员。".into());
+            return Err(SHADOW.into());
         }
         self.step("正在检查损坏情况…");
         let errors = self.verify("verify", &work)?;
@@ -365,7 +682,7 @@ impl Ctx<'_> {
         let mut best = self.level(&work, &file("level1.fbk")?, &file("level1.fdb")?, "plain", &base)?;
         let _ = fs::remove_file(dir.join("level1.fbk"));
 
-        if !best.as_ref().is_some_and(|c| complete(&base, c)) {
+        if !best.as_ref().is_some_and(|c| c.complete(&base)) {
             self.step("直接备份不完整,正在修补数据库(mend)…");
             // 从原库重新复制:前面的步骤可能已经改动了副本。
             self.copy(original, size, &work)?;
@@ -387,7 +704,10 @@ impl Ctx<'_> {
                 second = self.level(&work, &fbk, &fdb, "ignore", &base)?;
             }
             best = match (best, second) {
-                (Some(a), Some(b)) => Some(if b.total() > a.total() { b } else { a }),
+                (Some(a), Some(b)) => {
+                    let score = |c: &Candidate| (c.total(), Reverse(c.missing(&base).objects.len()));
+                    Some(if score(&b) > score(&a) { b } else { a })
+                }
                 (a, b) => a.or(b),
             };
         }
@@ -405,20 +725,39 @@ impl Ctx<'_> {
         }
         self.step("正在检查修复后的数据库…");
         let clean = self.verify("verify", best.path.to_str().unwrap_or_default())?.is_some_and(|e| e.total() == 0);
-        let whole = complete(&base, &best) && best.failed_indexes.is_empty() && clean;
+        // 只有没经过修补就完整恢复出来的,才能说没有丢失数据。
+        let whole = best.complete(&base) && best.failed_indexes.is_empty() && clean && !best.mended;
         let status = match errors {
             Some(e) if whole && e.total() == 0 => Status::Healthy,
             Some(e) if whole && e.index_only() => Status::Fixed,
             _ => Status::Partial,
         };
-        let mut report = report(status, &base, errors, &best, clean);
-        if best.path == dir.join("level2.fdb") {
-            report.push_str("数据库经过修补,损坏位置附近的长文本、图片等内容也可能丢失,不体现在记录数上。\n");
+        let mut notes = Vec::new();
+        if !clean {
+            notes.push("修复后的数据库校验没有通过,请谨慎使用。".to_owned());
+        }
+        if !best.failed_indexes.is_empty() {
+            notes.push(format!(
+                "以下索引没有建成(可能有重复或缺失的数据,主键、外键检查会失效):{}",
+                best.failed_indexes.join("、")
+            ));
+        }
+        if best.mended {
+            notes.push("数据库经过修补,损坏位置附近的长文本、图片等内容也可能丢失,不体现在记录数上。".into());
+        }
+        if base.info.is_none() {
+            notes.push("原库的表清单读不出来,无法确认丢失了哪些数据。".into());
+        } else if owner(&base).is_none() {
+            notes.push("原库的所有者读不出来,修复后的所有者是 SYSDBA。".into());
         }
         let new = Header::parse(&read_head(&best.path)?).map_err(|_| "修复后的数据库文件头不正确")?;
         if new.forced_writes() != header.forced_writes() {
-            report.push_str("\n注意:“强制写入”设置与原库不同。\n");
+            notes.push("“强制写入”设置与原库不同。".into());
         }
+        if header.shutdown() {
+            notes.push("原库处于离线(停用)状态,软件可能因此打不开它。".into());
+        }
+        let report = report(status, &base, errors, &best, &notes);
         if status == Status::Healthy {
             let _ = fs::remove_file(&best.path);
             return Ok((status, report, None));
@@ -431,22 +770,21 @@ impl Ctx<'_> {
         let _ = fs::remove_file(fbk);
         let _ = fs::remove_file(fdb);
         if self.call(&["backup", work, fbk, mode])?.is_err() {
+            self.disk_full(fbk)?;
             return Ok(None);
         }
-        let known = |key: &str| base.info.as_ref().map(|i| i[key].clone()).unwrap_or_default();
-        let owner = known("owner").as_str().filter(|o| !o.is_empty()).unwrap_or("SYSDBA").to_owned();
+        let owner = owner(base).unwrap_or("SYSDBA").to_owned();
         if self.call(&["restore", fbk, fdb, &owner])?.is_err() {
+            self.disk_full(fdb)?;
             // 重复的主键等会让整个恢复失败:先不建索引,之后由 finish 逐个建,建不成的写进报告。
             let _ = fs::remove_file(fdb);
             if self.call(&["restore-no-index", fbk, fdb, &owner])?.is_err() {
+                self.disk_full(fdb)?;
                 let _ = fs::remove_file(fdb);
                 return Ok(None);
             }
         }
-        let inactive = match known("inactive") {
-            Json::Null => "[]".into(),
-            list => list.to_string(),
-        };
+        let inactive = base.info.as_ref().map_or("[]".into(), |i| i["inactive"].to_string());
         let finished = self.call(&["finish", fdb, &inactive])?;
         let header = Header::parse(&read_head(Path::new(fdb))?);
         let (Ok(finished), Ok(header)) = (finished, header) else { return Ok(None) };
@@ -459,7 +797,13 @@ impl Ctx<'_> {
         if snap.info.is_none() {
             return Ok(None);
         }
-        Ok(Some(Candidate { path: fdb.into(), rows: snap.rows, failed_indexes }))
+        Ok(Some(Candidate { path: fdb.into(), snap, failed_indexes, mended: mode == "ignore" }))
+    }
+
+    /// 某一步失败后调用:如果是因为磁盘写满,就不必再试别的方法。
+    fn disk_full(&self, path: &str) -> Result<(), String> {
+        let dir = Path::new(path).parent().expect("文件有上级目录");
+        enough_space(dir, 20 << 20).and_then(|()| enough_space(&self.rt.dir, 20 << 20))
     }
 
     /// 错误个数。损坏严重时引擎连校验都做不了,返回 None。
@@ -470,38 +814,36 @@ impl Ctx<'_> {
     }
 
     fn snapshot(&mut self, path: &str) -> Result<Snapshot, String> {
-        let Ok(info) = self.call(&["info", path])? else { return Ok(Snapshot { info: None, rows: BTreeMap::new() }) };
+        let Ok(info) = self.call(&["info", path])? else { return Ok(Snapshot::default()) };
         let tables: Vec<String> = serde_json::from_value(info["tables"].clone()).unwrap_or_default();
-        let mut rows = BTreeMap::new();
-        let mut at = 0;
-        while at < tables.len() {
-            let mut seen = Vec::new();
-            let result = self.spawn(&["counts", path, &at.to_string()], &mut |v| {
-                if v.get("table").is_some() {
-                    seen.push(v["rows"].as_i64());
+        let counts = self.items("counts", path, tables.len())?;
+        let rows = tables.into_iter().zip(counts.iter().map(Json::as_i64)).collect();
+        let lists = self.items("objects", path, KINDS.len())?;
+        let objects = KINDS.into_iter().zip(lists.into_iter().map(|l| serde_json::from_value(l).ok())).collect();
+        Ok(Snapshot { info: Some(info), rows, objects })
+    }
+
+    /// 执行逐项报告结果的操作。在某一项上崩溃或停住时,跳过它继续。读不出来的项为 null。
+    fn items(&mut self, job: &str, path: &str, count: usize) -> Result<Vec<Json>, String> {
+        let mut values = vec![Json::Null; count];
+        let (mut at, mut stalls) = (0, 0);
+        while at < count && stalls < MAX_STALLS {
+            let mut next = at;
+            let result = self.spawn(&[job, path, &at.to_string()], IDLE_LIMIT, &mut |v| {
+                if let Some(i) = v["item"].as_u64().map(|i| i as usize).filter(|&i| i < count) {
+                    values[i] = v["value"].clone();
+                    next = i + 1;
                 }
             })?;
-            for n in seen.iter() {
-                if let Some(name) = tables.get(at) {
-                    rows.insert(name.clone(), *n);
-                    at += 1;
-                }
+            match result {
+                Ok(_) => break,
+                Err(e) if e == STALLED => stalls += 1,
+                Err(_) => {}
             }
-            if result.is_ok() {
-                break;
-            }
-            // 在某个表上崩溃、停住,没来得及报告:跳过它。
-            if seen.last() != Some(&None) {
-                if let Some(name) = tables.get(at) {
-                    rows.insert(name.clone(), None);
-                    at += 1;
-                }
-            }
+            // 没有报告任何一项就结束了:跳过正在读的那一项。报告过的,下一次从它的后一项开始。
+            at = if next == at { at + 1 } else { next };
         }
-        for name in tables {
-            rows.entry(name).or_insert(None);
-        }
-        Ok(Snapshot { info: Some(info), rows })
+        Ok(values)
     }
 
     fn copy(&mut self, from: &mut File, size: u64, to: &str) -> Result<(), String> {
@@ -529,20 +871,35 @@ impl Ctx<'_> {
     }
 
     fn call(&mut self, args: &[&str]) -> Result<Result<Json, String>, String> {
-        self.spawn(args, &mut |_| ())
+        self.spawn(args, IDLE_LIMIT, &mut |_| ())
     }
 
     /// 在子进程中执行一项操作。外层的 Err 表示用户取消;内层的 Err 表示这项操作失败。
-    fn spawn(&mut self, args: &[&str], on: &mut dyn FnMut(&Json)) -> Result<Result<Json, String>, String> {
+    fn spawn(
+        &mut self,
+        args: &[&str],
+        idle: Duration,
+        on: &mut dyn FnMut(&Json),
+    ) -> Result<Result<Json, String>, String> {
         self.note(&format!("-- {args:?}"));
-        let result = self.spawn_inner(args, on);
+        let result = self.spawn_inner(args, idle, on);
         if let Ok(Err(e)) = &result {
             self.note(&format!("失败: {e}"));
+            // 中途有别的引擎启动:这不是修复方法的问题,换方法也没有用。
+            if e.contains(BUSY) {
+                return Err(BUSY.into());
+            }
         }
         result
     }
 
-    fn spawn_inner(&mut self, args: &[&str], on: &mut dyn FnMut(&Json)) -> Result<Result<Json, String>, String> {
+    fn spawn_inner(
+        &mut self,
+        args: &[&str],
+        idle: Duration,
+        on: &mut dyn FnMut(&Json),
+    ) -> Result<Result<Json, String>, String> {
+        let spin = limit("FBREPAIR_SPIN_SECS", SPIN_LIMIT);
         let child = Command::new(self.rt.worker_exe())
             .args(["--worker", "repair"])
             .args(args)
@@ -565,14 +922,16 @@ impl Ctx<'_> {
             }
         });
         let mut result = Err("引擎崩溃,没有给出结果".to_owned());
-        let (mut activity, mut since) = (child.activity(), Instant::now());
+        // 分别记录处理器和读写最后一次变化的时间。
+        let ((mut cpu, mut io), started) = (child.activity(), Instant::now());
+        let (mut cpu_since, mut io_since) = (started, started);
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED.into());
             }
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(line) => {
-                    since = Instant::now();
+                    (cpu_since, io_since) = (Instant::now(), Instant::now());
                     let Ok(v) = serde_json::from_str::<Json>(&line) else { continue };
                     if let Some(text) = v["log"].as_str() {
                         self.note(text);
@@ -587,11 +946,18 @@ impl Ctx<'_> {
                 Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = child.activity();
-                    if now != activity {
-                        (activity, since) = (now, Instant::now());
-                    } else if since.elapsed() > IDLE_LIMIT {
+                    if now.0 != cpu {
+                        (cpu, cpu_since) = (now.0, Instant::now());
+                    }
+                    if now.1 != io {
+                        (io, io_since) = (now.1, Instant::now());
+                    }
+                    let quiet = cpu_since.max(io_since).elapsed();
+                    // 试运行只需片刻,到时间没有完成就是停住了:引擎互相等待时也会占用一点处理器。
+                    let probing = args[0] == "probe" && started.elapsed() > idle;
+                    if quiet > idle || io_since.elapsed() > spin || probing {
                         // 已给出结果、只是退出时停住的,结果仍然有效。
-                        return Ok(result.map_err(|_| "引擎停住,没有响应".into()));
+                        return Ok(result.map_err(|_| STALLED.into()));
                     }
                 }
             }
@@ -627,7 +993,7 @@ impl Guard {
     }
 
     /// 占用的处理器时间和读写次数,用来判断是否停住。
-    fn activity(&self) -> (u64, u64, u64) {
+    fn activity(&self) -> (u64, (u64, u64)) {
         let handle = self.0.as_raw_handle() as HANDLE;
         // SAFETY: 句柄有效;各输出变量有效。
         unsafe {
@@ -637,7 +1003,7 @@ impl Guard {
             let mut io: IO_COUNTERS = std::mem::zeroed();
             GetProcessIoCounters(handle, &mut io);
             let time = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-            (time(kernel) + time(user), io.ReadOperationCount, io.WriteOperationCount)
+            (time(kernel) + time(user), (io.ReadOperationCount, io.WriteOperationCount))
         }
     }
 }
@@ -668,31 +1034,50 @@ fn free_space(dir: &Path) -> io::Result<u64> {
     }
 }
 
-/// 每个表都读得出来,而且行数不少于原库。
-fn complete(base: &Snapshot, c: &Candidate) -> bool {
-    base.info.is_some()
-        && base.rows.iter().all(|(t, n)| match (n, c.rows.get(t)) {
-            (Some(n), Some(Some(m))) => m >= n,
-            _ => false,
-        })
+fn enough_space(dir: &Path, need: u64) -> Result<(), String> {
+    let free = free_space(dir).map_err(|e| format!("查询磁盘空间失败:{e}"))?;
+    if free < need {
+        let dir = dir.display();
+        return Err(format!("磁盘空间不足:{dir} 所在的磁盘需要 {} MB,只剩 {} MB。", need >> 20, free >> 20));
+    }
+    Ok(())
 }
 
-fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Candidate, clean: bool) -> String {
+fn owner(base: &Snapshot) -> Option<&str> {
+    base.info.as_ref()?["owner"].as_str().filter(|o| !o.is_empty())
+}
+
+/// 重要的提醒在前,逐项的清单在后:对话框只显示得下前面一部分。
+fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Candidate, notes: &[String]) -> String {
     let mut out = String::from(match status {
-        Status::Healthy => "没有发现损坏,数据库不需要修复,原文件没有改动。\n如果软件仍然报错,问题可能不在数据库文件。\n",
-        Status::Fixed => "修复成功:只有索引损坏,已经重建。每个表的记录数都与原库一致。\n",
-        _ => "已得到可以使用的数据库,但原库的数据有损坏,请查看下面的情况再决定是否启用。\n",
+        Status::Healthy => {
+            "没有发现损坏,数据库不需要修复,原文件没有改动。\n如果软件仍然报错,问题可能不在数据库文件。\n"
+        }
+        Status::Fixed => {
+            "修复完成:只有索引损坏,已经重建,未发现数据丢失。\n启用后请打开软件,检查最近几天的单据是否齐全。\n"
+        }
+        _ => "已得到可以使用的数据库,但有数据损坏或丢失,请看完下面的情况再决定是否启用。\n",
     });
     match errors {
         Some(e) => out += &format!("原库校验错误:共 {} 处,其中索引 {} 处。\n", e.total(), e.index),
         None => out += "原库损坏较重,无法完成校验。\n",
     }
-    if base.info.is_none() {
-        out += "\n原库的表清单读不出来,无法确认丢失了哪些数据。\n";
+    for note in notes {
+        out += &format!("注意:{note}\n");
+    }
+    let missing = best.missing(base);
+    if !missing.unknown.is_empty() {
+        out += &format!("注意:以下内容无法核对,可能有丢失:{}\n", missing.unknown.join("、"));
+    }
+    if !missing.objects.is_empty() {
+        out += &format!("注意:以下内容没有恢复出来,软件可能因此出错(共 {} 项):\n", missing.objects.len());
+        for name in &missing.objects {
+            out += &format!("  {name}\n");
+        }
     }
     let mut same = 0;
     for (table, n) in &base.rows {
-        match (n, best.rows.get(table).copied().flatten()) {
+        match (n, best.snap.rows.get(table).copied().flatten()) {
             (Some(n), Some(m)) if m >= *n => same += 1,
             (Some(n), Some(m)) => out += &format!("表 {table}:原有 {n} 条,修复后 {m} 条,少 {} 条\n", n - m),
             (Some(n), None) => out += &format!("表 {table}:原有 {n} 条,修复后读不出来\n"),
@@ -700,22 +1085,13 @@ fn report(status: Status, base: &Snapshot, errors: Option<ErrCounts>, best: &Can
             (None, None) => out += &format!("表 {table}:没有救回来\n"),
         }
     }
-    out += &format!("记录数一致的表:{same} 个;修复后共 {} 条记录。\n", best.total());
-    if !best.failed_indexes.is_empty() {
-        out += &format!(
-            "以下索引没有建成(可能有重复或缺失的数据,主键、外键检查会失效):{}\n",
-            best.failed_indexes.join("、")
-        );
-    }
-    if !clean {
-        out += "修复后的数据库校验没有通过,请谨慎使用。\n";
-    }
-    out
+    out + &format!("记录数一致的表:{same} 个;修复后共 {} 条记录。\n", best.total())
 }
 
 impl Outcome {
     /// 用修复后的数据库替换原库。原库改名保留在同一目录,返回它的新路径。
-    pub fn apply(self) -> Result<PathBuf, String> {
+    /// 失败后可以再试:原库仍然锁着。
+    pub fn apply(&self) -> Result<PathBuf, String> {
         let new = self.repaired.as_ref().ok_or("没有可以启用的数据库")?;
         let stem = self.original.file_stem().unwrap_or_default().to_string_lossy();
         let ext = self.original.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -734,7 +1110,12 @@ impl Outcome {
                 fs::rename(&backup, &self.original)
                     .map_err(|e2| format!("替换失败:{e};原库现在的名字是 {},改回原名也失败:{e2}", backup.display()))?;
             }
-            return Err(format!("替换失败:{e}。原数据库没有改动。"));
+            let state = if self.original.exists() {
+                "原数据库没有改动。".to_owned()
+            } else {
+                format!("请检查这两个文件:{} 和 {}", self.original.display(), backup.display())
+            };
+            return Err(format!("替换失败:{e}。{state}\n修复后的数据库在:{}", new.display()));
         }
         Ok(backup)
     }

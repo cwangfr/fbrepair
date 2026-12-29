@@ -103,6 +103,7 @@ pub fn sweep(fb: &Fb, db: &str) -> Result<(), FbError> {
     let path = database_path(db)?;
     let mut dpb = Dpb::new("SYSDBA")?;
     dpb.item(ISC_DPB_SWEEP, &[ISC_DPB_RECORDS])?;
+    dpb.item(ISC_DPB_NO_DB_TRIGGERS, &[1])?;
     let db = Db { fb, handle: Cell::new(0), dialect: 3, verified: false };
     // SAFETY: 同 attach。清理在连接过程中完成。
     fb.call(|status| unsafe {

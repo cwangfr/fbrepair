@@ -1,7 +1,7 @@
 //! 界面(第一版):选文件,点一次按钮,看结果。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -14,7 +14,14 @@ use std::{
 
 use native_windows_gui as nwg;
 
-use crate::repair::{repair, Outcome, Single, Status};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDRETRY, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_ICONWARNING, MB_RETRYCANCEL, MB_YESNO,
+};
+
+use crate::{
+    repair::{repair, Outcome, Single, Status},
+    runtime::wide,
+};
 
 const TITLE: &str = "Firebird 数据库修复工具";
 
@@ -36,6 +43,8 @@ struct App {
     notice: nwg::Notice,
     cancel: Arc<AtomicBool>,
     running: RefCell<Option<Receiver<Msg>>>,
+    /// 正在询问是否取消。此时先不处理进度和结果,以免两个对话框叠在一起。
+    asking: Cell<bool>,
 }
 
 pub fn run() {
@@ -154,6 +163,9 @@ impl App {
     }
 
     fn receive(&self) {
+        if self.asking.get() {
+            return;
+        }
         loop {
             // 不能在借用期间弹出对话框:对话框运行时还会收到其他事件。
             let msg = match &*self.running.borrow() {
@@ -190,34 +202,45 @@ impl App {
             };
             return;
         }
-        // 表很多时对话框放不下,完整内容在窗口和报告文件中。
-        let brief: String = outcome.report.lines().take(18).collect::<Vec<_>>().join("\n");
+        // 内容很多时对话框放不下,完整内容在窗口和报告文件中。
+        let lines: Vec<_> = outcome.report.lines().collect();
+        let mut brief = lines[..lines.len().min(18)].join("\n");
+        if lines.len() > 18 {
+            brief += &format!("\n……还有 {} 行,请看窗口或 report.txt", lines.len() - 18);
+        }
         let partial = outcome.status == Status::Partial;
-        let choice = nwg::modal_message(
-            &self.window,
-            &nwg::MessageParams {
-                title: TITLE,
-                content: &format!("{brief}\n\n是否现在启用修复后的数据库?\n原数据库会改名保留,不会删除。"),
-                buttons: nwg::MessageButtons::YesNo,
-                icons: if partial { nwg::MessageIcons::Warning } else { nwg::MessageIcons::Question },
-            },
-        );
-        if choice != nwg::MessageChoice::Yes {
-            let kept = outcome.repaired.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let text = format!("{brief}\n\n是否现在启用修复后的数据库?\n原数据库会改名保留,不会删除。");
+        // 可能丢失数据时,按回车不会误选“是”。
+        let style = MB_YESNO | if partial { MB_ICONWARNING | MB_DEFBUTTON2 } else { MB_ICONQUESTION };
+        let kept = outcome.repaired.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        if self.ask(&text, style) != IDYES {
             self.log.appendln(&format!("没有启用。原数据库没有改动,修复后的数据库在:{kept}"));
             return;
         }
-        match outcome.apply() {
-            Ok(backup) => {
-                let text = format!("已启用修复后的数据库。\n原数据库保存为:\n{}", backup.display());
-                self.log.appendln(&text.replace('\n', "\r\n"));
-                nwg::modal_info_message(&self.window, TITLE, &text);
-            }
-            Err(e) => {
-                self.log.appendln(&e);
-                nwg::modal_error_message(&self.window, TITLE, &e);
+        loop {
+            match outcome.apply() {
+                Ok(backup) => {
+                    let text = format!("已启用修复后的数据库。\n原数据库保存为:\n{}", backup.display());
+                    self.log.appendln(&text.replace('\n', "\r\n"));
+                    nwg::modal_info_message(&self.window, TITLE, &text);
+                    return;
+                }
+                Err(e) => {
+                    self.log.appendln(&e.replace('\n', "\r\n"));
+                    let text = format!("{e}\n\n可能有备份或杀毒软件占用着文件,可以稍后重试。");
+                    if self.ask(&text, MB_RETRYCANCEL | MB_ICONERROR) != IDRETRY {
+                        return;
+                    }
+                }
             }
         }
+    }
+
+    fn ask(&self, text: &str, style: u32) -> i32 {
+        let (text, title) = (wide(text.as_ref()), wide(TITLE.as_ref()));
+        let window = self.window.handle.hwnd().map_or(std::ptr::null_mut(), |h| h.cast());
+        // SAFETY: 两个字符串都以 0 结尾,在调用期间有效;窗口句柄属于本线程。
+        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), style) }
     }
 
     fn close(&self, data: &nwg::EventData) {
@@ -227,18 +250,14 @@ impl App {
         if let nwg::EventData::OnWindowClose(data) = data {
             data.close(false);
         }
-        let choice = nwg::modal_message(
-            &self.window,
-            &nwg::MessageParams {
-                title: TITLE,
-                content: "正在修复。要取消吗?\n原数据库不会改动。",
-                buttons: nwg::MessageButtons::YesNo,
-                icons: nwg::MessageIcons::Question,
-            },
-        );
-        if choice == nwg::MessageChoice::Yes {
+        if self.asking.replace(true) {
+            return;
+        }
+        if self.ask("正在修复。要取消吗?\n原数据库不会改动。", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
             self.cancel.store(true, Ordering::Relaxed);
         }
+        self.asking.set(false);
+        self.receive();
     }
 
     fn busy(&self, on: bool) {

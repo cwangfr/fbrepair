@@ -250,8 +250,8 @@ fn blob_record(id: i64) -> u64 {
 
 /// 整个文件的内容。
 pub struct Raw {
-    bytes: Vec<u8>,
-    page_size: usize,
+    pub bytes: Vec<u8>,
+    pub page_size: usize,
 }
 
 impl Raw {
@@ -261,44 +261,44 @@ impl Raw {
         Raw { bytes, page_size }
     }
 
-    fn count(&self) -> u32 {
+    pub fn count(&self) -> u32 {
         (self.bytes.len() / self.page_size) as u32
     }
 
-    fn page(&self, page: u32) -> &[u8] {
+    pub fn page(&self, page: u32) -> &[u8] {
         &self.bytes[page as usize * self.page_size..][..self.page_size]
     }
 
-    fn word(&self, page: u32, at: usize) -> u16 {
+    pub fn word(&self, page: u32, at: usize) -> u16 {
         u16::from_le_bytes([self.page(page)[at], self.page(page)[at + 1]])
     }
 
-    fn of_type(&self, page_type: u8) -> Vec<u32> {
+    pub fn of_type(&self, page_type: u8) -> Vec<u32> {
         (0..self.count()).filter(|&p| self.page(p)[0] == page_type).collect()
     }
 
     /// 属于一张表的某类页。`at` 是这类页中表号的偏移。
-    fn of_table(&self, page_type: u8, at: usize, table: u16) -> Vec<u32> {
+    pub fn of_table(&self, page_type: u8, at: usize, table: u16) -> Vec<u32> {
         self.of_type(page_type).into_iter().filter(|&p| self.word(p, at) == table).collect()
     }
 
     /// 全部数据页,包括只有 BLOB 或记录片段的。
-    fn data_pages(&self, table: u16) -> Vec<u32> {
+    pub fn data_pages(&self, table: u16) -> Vec<u32> {
         self.of_table(DATA_PAGE, 20, table)
     }
 
-    fn middle_data_page(&self, table: u16) -> u32 {
+    pub fn middle_data_page(&self, table: u16) -> u32 {
         let mut pages = self.data_pages(table);
         pages.retain(|&p| !self.records_on(p, table).is_empty());
         pages[pages.len() / 2]
     }
 
-    fn pointer_pages(&self, table: u16) -> Vec<u32> {
+    pub fn pointer_pages(&self, table: u16) -> Vec<u32> {
         self.of_table(POINTER_PAGE, 26, table)
     }
 
     /// 编号最小的索引(主键)的叶页。
-    fn index_leaves(&self, table: u16) -> Vec<u32> {
+    pub fn index_leaves(&self, table: u16) -> Vec<u32> {
         let mut leaves = self.of_table(INDEX_PAGE, 28, table);
         leaves.retain(|&p| self.page(p)[33] == 0);
         let first = leaves.iter().map(|&p| self.page(p)[32]).min().expect("这张表没有索引");
@@ -306,11 +306,11 @@ impl Raw {
         leaves
     }
 
-    fn per_page(&self) -> u64 {
+    pub fn per_page(&self) -> u64 {
         max_records_per_page(self.page_size as u16)
     }
 
-    fn sequence(&self, data_page: u32) -> u64 {
+    pub fn sequence(&self, data_page: u32) -> u64 {
         u32::from_le_bytes(self.page(data_page)[16..20].try_into().unwrap()).into()
     }
 
@@ -319,12 +319,12 @@ impl Raw {
         candidate_records(&mut Cursor::new(&self.bytes), self.page_size as u16, table).unwrap()
     }
 
-    fn records_on(&self, page: u32, table: u16) -> Vec<u64> {
+    pub fn records_on(&self, page: u32, table: u16) -> Vec<u64> {
         candidate_records(&mut Cursor::new(self.page(page)), self.page_size as u16, table).unwrap()
     }
 
     /// 一条记录的压缩数据在页内的位置。
-    fn record_data(&self, page: u32, record: u64) -> Range<usize> {
+    pub fn record_data(&self, page: u32, record: u64) -> Range<usize> {
         let entry = 24 + 4 * (record % self.per_page()) as usize;
         let offset = usize::from(self.word(page, entry));
         offset + RECORD_HEADER_LEN..offset + usize::from(self.word(page, entry + 2))
@@ -336,7 +336,7 @@ impl Raw {
     }
 
     /// 数据页上每一项的记录标志。
-    fn flags(&self, page: u32) -> Vec<u16> {
+    pub fn flags(&self, page: u32) -> Vec<u16> {
         let offsets = (0..usize::from(self.word(page, 22))).map(|i| usize::from(self.word(page, 24 + 4 * i)));
         offsets.filter(|&o| o != 0).map(|o| self.word(page, o + 10)).collect()
     }
