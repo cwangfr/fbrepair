@@ -200,10 +200,15 @@ fn make(kind: &str, dir: &Path) {
         "difference_file" => {
             return exec(&[&format!("ALTER DATABASE ADD DIFFERENCE FILE '{}'", dir.join("D.DLT").display())])
         }
-        "dropped_shadow" => {
+        "dropped_shadow" | "cleared_shadow" => {
             let create = format!("CREATE SHADOW 1 '{}'", dir.join("S.SHD").display());
             exec(&[&create, "DROP SHADOW 1"]);
-            return exec(&["SELECT COUNT(*) FROM RDB$FILES", "SELECT 1 FROM RDB$DATABASE"]);
+            exec(&["SELECT 1 FROM RDB$DATABASE"]);
+            // 只有读过这张表,引擎才会清掉残留的旧记录。
+            if kind == "cleared_shadow" {
+                exec(&["SELECT COUNT(*) FROM RDB$FILES"]);
+            }
+            return;
         }
         // 引擎自身的限制:字段单独授过权,再改名,备份就无法恢复。
         "renamed_grant" => {
@@ -504,8 +509,9 @@ fn shadow_files_are_never_touched() {
     for kind in ["shadow_manual", "shadow_auto", "shadow_moved"] {
         case(kind, "", &["影子文件"]);
     }
-    // 影子文件删除后,旧记录还留在文件中,分不清是否仍然有效,所以照样拒绝,但要说明出路。
+    // 影子文件删除后,旧记录可能还留在文件中,分不清是否仍然有效,所以照样拒绝,但要说明出路。
     case("dropped_shadow", "", &["曾经带有", "gbak"]);
+    case("cleared_shadow", "Healthy", &[]);
 }
 
 /// 引擎陷入死循环时按没有读写来判断,不会一直等下去。
