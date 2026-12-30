@@ -8,7 +8,9 @@ internal Firebird consistency check (can't continue after bugcheck)
 
 单个 exe，内嵌 Firebird 2.5.8 引擎，不需要安装 Firebird，也不需要 SYSDBA 密码。给运维人员使用：选择数据库，点“开始修复”，看结果，决定是否启用。
 
-> **开发中，尚未完成验收。** 还没有在真实的损坏数据库和大型数据库上充分验证，也没有发布可下载的 exe。
+下载：[Releases](https://github.com/cwangfr/fbrepair/releases) 中的 `FbRepair.exe`。
+
+> **早期版本，尚未完成验收。** 还没有在真实的损坏数据库和大型数据库上充分验证，建议先用数据库的副本试一次。
 > 结果为“部分修复”时，启用前请核对业务数据，并保留好原数据库。
 
 ## 修复过程
@@ -38,7 +40,7 @@ internal Firebird consistency check (can't continue after bugcheck)
 - 先关闭使用该数据库的软件。
 - 磁盘剩余空间至少为数据库大小的 4 倍再加 500 MB。
 
-命令行版本：
+命令行版本（没有提供下载，需要自行构建）：
 
 ```
 fbrepair-cli repair C:\data\shop.fdb            只修复，不启用
