@@ -16,14 +16,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
-use windows_sys::Win32::Globalization::GetACP;
+use windows_sys::Win32::Globalization::CP_ACP;
 
 use crate::{
     census::{Fate, Older, View},
     fb::{
         consts::*,
         db::{attach, copy_blob, AttachOpts, Column, CopyError, Db, Statement, Transaction, Value},
-        svc, Fb, FbError,
+        from_code_page, svc, Fb, FbError,
     },
     header::Header,
     pointer::Directory,
@@ -704,7 +704,7 @@ impl<'d> Copier<'d> {
     fn blob_cell(&mut self, table: &str, record: u64, id: i64, column: &Column) -> String {
         match self.source.read_blob(id, CSV_BLOB) {
             Ok((content, more)) => {
-                let shown = if column.subtype == 1 { decode(&content) } else { hex(&content) };
+                let shown = if column.subtype == 1 { decode(&content, column.scale) } else { hex(&content) };
                 shown + if more { "(太长,后面的没有保存)" } else { "" }
             }
             Err(e) => {
@@ -804,17 +804,58 @@ impl Rejects {
     }
 }
 
-/// 不是有效的 UTF-8 时按系统的代码页解释:中文系统是 GBK,其他一律按 Windows-1252。
-fn decode(bytes: &[u8]) -> String {
-    // SAFETY: 没有参数。
-    decode_as(bytes, unsafe { GetACP() })
+/// `charset` 是字符集(低 8 位)和排序规则。
+fn decode(bytes: &[u8], charset: i16) -> String {
+    match code_page(charset & 0xff) {
+        CP_ACP => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            // 只是末尾的一个字没有取完(太长的文本),前面的已经看得出是 UTF-8。
+            Err(e) if e.error_len().is_none() && !bytes[..e.valid_up_to()].is_ascii() => {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+            Err(_) => from_code_page(bytes, CP_ACP),
+        },
+        declared => from_code_page(bytes, declared),
+    }
 }
 
-fn decode_as(bytes: &[u8], code_page: u32) -> String {
-    let other = if code_page == 936 { encoding_rs::GBK } else { encoding_rs::WINDOWS_1252 };
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => other.decode_without_bom_handling(bytes).0.into_owned(),
+/// Firebird 的字符集(`RDB$CHARACTER_SETS` 中的编号)对应的 Windows 代码页。
+/// 没有说明实际编码的(NONE、ASCII)、应为 UTF-8 的和 Windows 没有的返回 `CP_ACP`:先看是不是 UTF-8,再按系统的代码页。
+fn code_page(charset: i16) -> u32 {
+    match charset {
+        5 | 68 => 932, // SJIS_0208、CP943C
+        6 => 20932,    // EUCJ_0208
+        9 => 737,
+        10 => 437,
+        11 => 850,
+        12 => 865,
+        13 => 860,
+        14 => 863,
+        15 => 775,
+        16 => 858,
+        17 => 862,
+        18 => 864,
+        21 => 1252, // ISO8859_1:实际存的多半是 Windows-1252,两者只差控制字符
+        22 => 28592,
+        23 => 28593,
+        34..=39 => 28594 + (charset - 34) as u32, // ISO8859_4 到 ISO8859_9
+        40 => 28603,                             // ISO8859_13
+        44 => 949,                               // KSC_5601
+        45 => 852,
+        46 => 857,
+        47 => 861,
+        48 => 866,
+        49 => 869,
+        51..=55 => 1250 + (charset - 51) as u32, // WIN1250 到 WIN1254
+        56 => 950,                               // BIG_5
+        57 | 67 => 936,                          // GB_2312、GBK
+        58..=60 => 1255 + (charset - 58) as u32, // WIN1255 到 WIN1257
+        63 => 20866,                             // KOI8R
+        64 => 21866,                             // KOI8U
+        65 => 1258,
+        66 => 874,   // TIS620
+        69 => 54936, // GB18030
+        _ => CP_ACP,
     }
 }
 
@@ -830,8 +871,8 @@ fn cell(value: &Value, column: &Column) -> String {
         Value::Null => "NULL".into(),
         Value::Double(f) => f.to_string(),
         Value::Bytes(b) if column.subtype & 0xff == OCTETS => hex(b),
-        Value::Bytes(b) if column.sqltype == SQL_TEXT => decode(b).trim_end_matches(' ').to_owned(),
-        Value::Bytes(b) => decode(b),
+        Value::Bytes(b) if column.sqltype == SQL_TEXT => decode(b, column.subtype).trim_end_matches(' ').to_owned(),
+        Value::Bytes(b) => decode(b, column.subtype),
         Value::Int(n) => match column.sqltype {
             SQL_TYPE_DATE => date(*n),
             SQL_TYPE_TIME => time(*n),
@@ -1332,19 +1373,31 @@ mod tests {
         assert_eq!(show(863_999_999, SQL_TYPE_TIME, 0), "23:59:59.9999");
         assert_eq!(show(-1 << 32 | 432_000_000, SQL_TIMESTAMP, 0), "1858-11-16 12:00:00");
         let bytes = |b: &[u8], sqltype, subtype| cell(&Value::Bytes(b.to_vec()), &Column { sqltype, scale: 0, subtype });
-        assert_eq!(bytes(b"Ren\xe9  ", SQL_TEXT, 0), "Ren\u{e9}");
+        assert_eq!(bytes(b"Ren\xe9  ", SQL_TEXT, 53), "Ren\u{e9}");
         assert_eq!(bytes("\u{6536} ".as_bytes(), SQL_VARYING, 4), "\u{6536} ");
         assert_eq!(bytes(b"\0\xff", SQL_TEXT, 1), "0x00ff");
     }
 
-    /// 中文系统上,没有字符集的文本多半是 GBK。
+    /// GB18030 没有包括在内:Wine 没有这个代码页。
     #[test]
-    fn text_is_decoded_by_the_system_code_page() {
-        assert_eq!(decode_as(b"\xca\xd5\xd2\xf8", 936), "\u{6536}\u{94f6}");
-        assert_eq!(decode_as(b"Ren\xe9 \x80", 1252), "Ren\u{e9} \u{20ac}");
-        assert_eq!(decode_as(b"Ren\xe9", 1250), "Ren\u{e9}");
-        for code_page in [936, 1252] {
-            assert_eq!(decode_as("\u{6536}\u{e9}".as_bytes(), code_page), "\u{6536}\u{e9}");
+    fn text_is_decoded_by_its_character_set() {
+        const COLLATION: i16 = 3 << 8;
+        for (bytes, charset, text) in [
+            (&b"Ren\xe9 \x80"[..], 53, "Ren\u{e9} \u{20ac}"),
+            (b"Ren\xe9 \x80", 21 | COLLATION, "Ren\u{e9} \u{20ac}"),
+            (b"\xd7\xe5\xea", 52, "\u{427}\u{435}\u{43a}"),
+            (b"\xca\xd5\xd2\xf8", 57, "\u{6536}\u{94f6}"),
+            (b"\xca\xd5\xd2\xf8", 67, "\u{6536}\u{94f6}"),
+            // 看起来像 UTF-8 也按声明的字符集。
+            (b"\xc3\xa9", 53, "\u{c3}\u{a9}"),
+        ] {
+            assert_eq!(decode(bytes, charset), text, "{charset}");
+        }
+        // 没有声明,或者声明为 UTF-8。
+        for charset in [0, 2, 3, 4, 4 | COLLATION] {
+            assert_eq!(decode("\u{6536}\u{e9}".as_bytes(), charset), "\u{6536}\u{e9}", "{charset}");
+            assert_eq!(decode(b"\xe6\x94\xb6\xe6\x94", charset), "\u{6536}\u{fffd}", "{charset}");
+            assert_eq!(decode(b"\xca\xd5\xd2\xf8", charset), from_code_page(b"\xca\xd5\xd2\xf8", CP_ACP), "{charset}");
         }
     }
 

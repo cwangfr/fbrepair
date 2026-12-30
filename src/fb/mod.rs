@@ -277,10 +277,19 @@ fn to_code_page(s: &OsStr, code_page: u32) -> io::Result<Vec<u8>> {
 
 /// 引擎返回的文本使用系统代码页。
 pub(crate) fn from_acp(bytes: &[u8]) -> String {
+    from_code_page(bytes, CP_ACP)
+}
+
+/// 无法解释的字节换成替代字符。系统没有这个代码页时按系统代码页。
+pub(crate) fn from_code_page(bytes: &[u8], code_page: u32) -> String {
     let mut out = vec![0u16; bytes.len()];
     // SAFETY: 两个缓冲区的长度都如实传入;转换后的 UTF-16 单元数不会超过字节数。
-    let len =
-        unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), out.len() as i32) };
+    let len = unsafe {
+        MultiByteToWideChar(code_page, 0, bytes.as_ptr(), bytes.len() as i32, out.as_mut_ptr(), out.len() as i32)
+    };
+    if len == 0 && !bytes.is_empty() && code_page != CP_ACP {
+        return from_code_page(bytes, CP_ACP);
+    }
     String::from_utf16_lossy(&out[..len as usize])
 }
 

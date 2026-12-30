@@ -53,7 +53,7 @@ pub enum Value {
 pub struct Column {
     /// `SQL_...` 常量之一。
     pub sqltype: i16,
-    /// 小数位数的相反数。
+    /// 小数位数的相反数。文本 BLOB 是字符集。
     pub scale: i16,
     /// 文本是字符集,BLOB 是子类型。
     pub subtype: i16,

@@ -157,16 +157,16 @@ fn blobs(dir: &Path) {
     db.close().unwrap();
 }
 
-/// 有几行不符合后来加上的规则。
+/// 有几行不符合后来加上的规则。两个文本列的字符集不同,所以无论系统是哪个代码页,都能看出有没有按字符集解释。
 fn invalid(dir: &Path) {
     let db = new_db(dir, 3, &[
         "CREATE TABLE T (ID INTEGER NOT NULL PRIMARY KEY, NAME VARCHAR(20) CHARACTER SET WIN1252, PRICE NUMERIC(9,2), \
-         DAY_ DATE, NOTE BLOB SUB_TYPE TEXT, PIC BLOB SUB_TYPE 0)",
+         DAY_ DATE, NOTE BLOB SUB_TYPE TEXT CHARACTER SET WIN1251, PIC BLOB SUB_TYPE 0)",
         "INSERT INTO T VALUES (1, 'ok', 1, '2020-02-29', 'n', NULL)",
         "INSERT INTO T VALUES (2, 'a\"b,c', -12.05, '2020-02-29', 'long; note', 'xy')",
         "INSERT INTO T VALUES (4, 'ok2', 0, NULL, NULL, NULL)",
     ]);
-    db.query("INSERT INTO T VALUES (3, NULL, 5, NULL, ?, NULL)", &[Bytes(b"Livr\xe9".to_vec())]).unwrap();
+    db.query("INSERT INTO T VALUES (3, NULL, 5, NULL, ?, NULL)", &[Bytes(b"\xd7\xe5\xea".to_vec())]).unwrap();
     db.query("INSERT INTO T VALUES (5, ?, -1, NULL, NULL, NULL)", &[Bytes(b"Ren\xe9e".to_vec())]).unwrap();
     run(&db, &[
         "UPDATE RDB$RELATION_FIELDS SET RDB$NULL_FLAG = 1 WHERE RDB$RELATION_NAME = 'T' AND RDB$FIELD_NAME = 'NAME'",
@@ -530,7 +530,7 @@ fn invalid_rows_go_to_csv() {
     let cells = |i: usize| rows[i].iter().enumerate().filter(|(n, _)| *n != 1).map(|c| c.1).collect::<Vec<_>>();
     assert_eq!(cells(0), ["表", "ID", "NAME", "PRICE", "DAY_", "NOTE", "PIC"]);
     assert_eq!(cells(1), ["T", "2", "a\"b,c", "-12.05", "2020-02-29", "long; note", "0x7879"]);
-    assert_eq!(cells(2), ["T", "3", "NULL", "5.00", "NULL", "Livr\u{e9}", "NULL"]);
+    assert_eq!(cells(2), ["T", "3", "NULL", "5.00", "NULL", "\u{427}\u{435}\u{43a}", "NULL"]);
     assert_eq!(&cells(3)[..4], ["T", "5", "Ren\u{e9}e", "-1.00"]);
 }
 
